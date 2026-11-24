@@ -72,19 +72,19 @@ HDBSCAN KD neighbors retain CPU C16 (leaf SoA, leaf-block queries). CUDA uses th
 
 ## Development Commands
 
-Run from the repository root. Prefer `soldr cargo` whenever `soldr` is available on PATH; use plain `cargo` only when `soldr` is unavailable or keeps failing. CPU and CUDA backends are always compiled; only optional capabilities such as tracing need feature selection:
+Run from the repository root. CPU and CUDA backends are always compiled; only optional capabilities such as tracing need feature selection:
 
 ```sh
-soldr cargo build -p umap --release
-soldr cargo test -p umap-core
-soldr cargo test -p cuscan-common
-soldr cargo test -p hdbscan-core
-soldr cargo test -p hdbscan
-soldr cargo test -p umap
-soldr cargo fmt --all -- --check
-soldr cargo clippy --workspace --all-targets
-soldr cargo test -p umap
-soldr cargo bench -p umap --bench standard_umap_cpu
+cargo build -p umap --release
+cargo test -p umap-core
+cargo test -p cuscan-common
+cargo test -p hdbscan-core
+cargo test -p hdbscan
+cargo test -p umap
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo test -p umap
+cargo bench -p umap --bench standard_umap_cpu
 ```
 
 Python development and checks:
@@ -124,7 +124,7 @@ uv run maturin develop --release && uv run --no-sync myscript.py
 
 ## Runtime/Tooling Preferences
 
-Use Cargo for Rust (edition 2024) and uv for Python (3.12+). Maturin builds the native Python module. `rust-toolchain.toml` pins `nightly-2026-08-08` (rustc `1a98b1e13`); `.cargo/config.toml` configures `/usr/sbin/clang`, mold and nightly-only flags for x86-64 Linux. Install those tools or deliberately adjust the local configuration. `.vscode/settings.json` is optional personal editor configuration; no soldr editor extension is required.
+Use Cargo for Rust (edition 2024) and uv for Python (3.12+). Maturin builds the native Python module. `rust-toolchain.toml` pins `nightly-2026-08-08` (rustc `1a98b1e13`); `.cargo/config.toml` configures `/usr/sbin/clang`, mold and nightly-only flags for x86-64 Linux. Install those tools or deliberately adjust the local configuration. `.vscode/settings.json` is optional personal editor configuration.
 
 CPU (CubeCL LLVM) and CUDA backends are always compiled; default-feature selection does not disable either backend. The local LLVM bundle/build/JIT path can require network access, cache space, and LLVM support. The documented deployment target is Linux x86-64 including WSL2; the locally validated wheel baseline is manylinux 2.34, not a claim of other platform support or publication. CUDA still needs NVIDIA runtime support when selected and is not initialized merely by compiling it. Standard backend selection is Auto/Cpu/Cuda: Auto prefers discovered usable CUDA and uses CPU only when discovery confirms CUDA unavailable; explicit selections are strict, with no execution fallback.
 

@@ -5,7 +5,7 @@ Run immediately after the worker build, from any directory:
 
     uv run --no-sync comparison/native_provenance.py --source-root WORKTREE \
         --binary WORKTREE/target/release/examples/ann_construction_worker \
-        --build-command "soldr cargo build -p umap --release --example ... --features nvtx" \
+        --build-command "cargo build -p umap --release --example ... --features nvtx" \
         --profile release --features nvtx --out target/rinnd-4/phase-0/h-provenance.json
 
 The source hash covers `git diff --binary HEAD` over the build inputs followed by every

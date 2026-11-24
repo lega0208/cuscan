@@ -1090,7 +1090,6 @@ def stages(args):
     )
     build = child(
         [
-            "soldr",
             "cargo",
             "build",
             "-p",

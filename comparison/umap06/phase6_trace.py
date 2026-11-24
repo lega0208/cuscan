@@ -218,7 +218,7 @@ def scratch_env(manifest: dict[str, Any]) -> dict[str, str]:
 
 
 def cargo_test_argv(shard: dict[str, Any], no_run: bool) -> list[str]:
-    argv = ["soldr", "cargo", "test", "--release", "-p", shard["package"], *shard["target"]]
+    argv = ["cargo", "test", "--release", "-p", shard["package"], *shard["target"]]
     return argv + (["--no-run"] if no_run else [])
 
 

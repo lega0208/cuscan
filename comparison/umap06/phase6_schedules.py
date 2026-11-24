@@ -221,7 +221,7 @@ def profiling(out, data, profile_binary, transform_binary, bench_binaries):
 
 def verification():
     """V6 in plan order, focused default tests before each full suite."""
-    cargo = ["soldr", "cargo"]
+    cargo = ["cargo"]
     uv = ["uv", "run", "--no-sync"]
     return [
         item("test", [*cargo, "test", "-p", "umap-core", "default_"], focused=True),
