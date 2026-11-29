@@ -3,7 +3,7 @@
 # offers them. Review changes to this policy and dependency notices separately.
 [advisories]
 ignore = [
-    # Maintainer-approved: transitive compile-time proc-macro in Burn/CubeCL/faer.
+    # Maintainer-approved: transitive compile-time proc-macro in Burn/CubeCL.
     # This advisory concerns maintenance, not a vulnerability. Revisit when the
     # upstream numerical stack migrates away from paste; other advisories fail.
     { id = "RUSTSEC-2024-0436", reason = "Maintainer-approved exception for transitive compile-time paste; revisit on upstream migration" },

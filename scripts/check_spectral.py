@@ -2,6 +2,7 @@
 """Timeout-isolated Rust/SciPy spectral regression harness."""
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -18,6 +19,73 @@ from scipy.sparse.linalg import eigsh
 TIMEOUT_SECONDS = 300
 EIGENGAP_CLUSTER = 1e-6
 ANGLE_LIMIT = 1e-4
+PROBE_TEST = "init::solver_tests::external_spectral_probe"
+
+
+class ProbeError(RuntimeError):
+    def __init__(self, message, kind="infrastructure"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def check_solver_error(result):
+    if not isinstance(result, dict):
+        raise ProbeError("probe response must be a JSON object")
+    if result.get("fallback") is not False:
+        raise ProbeError("probe result must explicitly report fallback=false")
+    if "solver_error" in result:
+        error = result["solver_error"]
+        if (
+            not isinstance(error, dict)
+            or not isinstance(error.get("variant"), str)
+            or not error["variant"]
+            or not isinstance(error.get("message"), str)
+            or not error["message"]
+        ):
+            raise ProbeError("malformed solver_error envelope")
+        raise ProbeError(
+            f"{error['variant']}: {error['message'].splitlines()[0]}", "solver_failure"
+        )
+
+
+def failure_record(case, exc):
+    kind = getattr(
+        exc, "kind", "assertion" if isinstance(exc, AssertionError) else "infrastructure"
+    )
+    message = str(exc)
+    return {
+        "case": case,
+        "error": repr(exc),
+        "kind": kind,
+        "first_line": message.splitlines()[0] if message.splitlines() else "",
+    }
+
+
+def write_evidence(failures_path, case, seed, entries):
+    if not entries:
+        return {}
+    directory = pathlib.Path(failures_path).parent / "evidence"
+    directory.mkdir(parents=True, exist_ok=True)
+    name = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(case))
+    digest = hashlib.sha256(str(case).encode()).hexdigest()[:12]
+    path = directory / f"{name[:100]}-{digest}-{seed}.txt"
+    data = "\n".join(
+        f"stdout:\n{stdout}\nstderr:\n{stderr}\n" for stdout, stderr in entries
+    ).encode()
+    path.write_bytes(data)
+    return {"evidence_path": str(path), "evidence_sha256": hashlib.sha256(data).hexdigest()}
+
+
+PROBE_OUTPUT = []
+
+
+def capture_probe_output(stdout, stderr):
+    def text(value):
+        return (
+            value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+        )
+
+    PROBE_OUTPUT.append((text(stdout), text(stderr)))
 
 
 def graph_arrays(path):
@@ -212,7 +280,7 @@ def invoke_probe(graph, dims, seed, test_runner, timeout):
                     str(test_runner),
                     "--ignored",
                     "--exact",
-                    "standard_umap::init::solver_tests::external_spectral_probe",
+                    PROBE_TEST,
                     "--nocapture",
                 ],
                 check=True,
@@ -222,19 +290,21 @@ def invoke_probe(graph, dims, seed, test_runner, timeout):
                 env=env,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"external spectral test exceeded {timeout}s timeout") from exc
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(
-                f"external spectral test failed: {exc.stderr}\n{exc.stdout}"
+            capture_probe_output(exc.stdout, exc.stderr)
+            raise ProbeError(
+                f"external spectral test exceeded {timeout}s timeout", "timeout"
             ) from exc
+        except subprocess.CalledProcessError as exc:
+            capture_probe_output(exc.stdout, exc.stderr)
+            raise ProbeError(f"external spectral test failed: {exc.stderr}\n{exc.stdout}") from exc
+        capture_probe_output(child.stdout, child.stderr)
         if not response_path.is_file():
             raise RuntimeError(
                 f"external spectral test passed without writing {response_path}: {child.stderr}"
             )
         elapsed = time.monotonic() - started
         result = json.loads(response_path.read_text(encoding="utf-8"))
-        if result.get("fallback") is not False:
-            raise RuntimeError("probe result must explicitly report fallback=false")
+        check_solver_error(result)
         result["child_wall_seconds"] = elapsed
         result["native_stderr"] = child.stderr
         return result
@@ -403,7 +473,7 @@ def run_case(name, graph, dims, seed, test_runner, timeout):
 def main():
     parser = argparse.ArgumentParser(
         epilog=(
-            "Build the private test transport with `cargo test --release "
+            "Build the private test transport with `cargo test -p umap-core --release "
             "--no-default-features --features tracing --lib --no-run "
             "--message-format=json`; parse the compiler-artifact executable for "
             "the lib test target and copy it to artifacts/approved-plan-tooling/"
@@ -446,59 +516,33 @@ def main():
             if args.output
             else pathlib.Path("spectral-check-failures.latest.json")
         )
-    if not args.test_runner.is_file():
-        error = (
-            f"prebuilt library test runner not found: {args.test_runner}; "
-            "see harness help for the cargo test --no-run build and artifact copy command"
-        )
-        args.failures.write_text(
-            json.dumps({"failures": [{"case": "startup", "error": error}]}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        raise FileNotFoundError(error)
-    try:
-        cases = synthetic_cases(args.synthetic_manifest)
-    except Exception as exc:
-        args.failures.write_text(
-            json.dumps({"failures": [{"case": "synthetic-manifest", "error": repr(exc)}]}, indent=2)
-            + "\n",
-            encoding="utf-8",
-        )
-        raise
-    if not args.synthetic_only:
-        for kind in ("raw", "unique"):
-            for size in (15000, 50000):
-                path = args.frozen_root / f"rust-{kind}-{size}-42" / "spectral-graph.npz"
-                if not path.exists():
-                    error = f"required frozen graph missing: {path}"
-                    args.failures.write_text(
-                        json.dumps({"failures": [{"case": "startup", "error": error}]}, indent=2)
-                        + "\n",
-                        encoding="utf-8",
-                    )
-                    raise FileNotFoundError(error)
-                try:
-                    graph = graph_arrays(path)
-                except Exception as exc:
-                    args.failures.write_text(
-                        json.dumps(
-                            {"failures": [{"case": str(path), "error": repr(exc)}]}, indent=2
-                        )
-                        + "\n",
-                        encoding="utf-8",
-                    )
-                    raise
-                cases.append((str(path), graph, 2))
+    if args.output and args.output.resolve() == args.failures.resolve():
+        parser.error("--output and --failures must name different files")
     results, failures = [], []
+    cases = []
+    case = "startup"
+    try:
+        if not args.test_runner.is_file():
+            raise FileNotFoundError(f"prebuilt library test runner not found: {args.test_runner}")
+        case = "synthetic-manifest"
+        cases = synthetic_cases(args.synthetic_manifest)
+        if not args.synthetic_only:
+            for kind in ("raw", "unique"):
+                for size in (15000, 50000):
+                    path = args.frozen_root / f"rust-{kind}-{size}-42" / "spectral-graph.npz"
+                    case = str(path)
+                    cases.append((str(path), graph_arrays(path), 2))
+    except Exception as exc:
+        failures.append(failure_record(case, exc))
+        cases = []
     for name, graph, dims in cases:
+        PROBE_OUTPUT.clear()
         try:
             results.append(run_case(name, graph, dims, args.seed, args.test_runner, args.timeout))
         except Exception as exc:
-            failures.append({"case": name, "error": repr(exc)})
-            args.failures.write_text(
-                json.dumps({"failures": failures, "completed": results}, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            failure = failure_record(name, exc)
+            failure.update(write_evidence(args.failures, name, args.seed, PROBE_OUTPUT))
+            failures.append(failure)
     output = json.dumps(
         {"timeout_seconds": args.timeout, "results": results, "failures": failures}, indent=2
     )
@@ -509,9 +553,11 @@ def main():
     if args.output:
         args.output.write_text(output + "\n", encoding="utf-8")
     if failures:
-        raise SystemExit(
-            f"{len(failures)} spectral cases failed; details persisted to {args.failures}"
+        print(
+            f"{len(failures)} spectral cases failed; details persisted to {args.failures}",
+            file=sys.stderr,
         )
+        raise SystemExit(1 if any(f["kind"] == "infrastructure" for f in failures) else 3)
     print(output)
 
 

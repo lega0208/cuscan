@@ -3,10 +3,10 @@
 //! usage: profile_standard_stages INPUT_RAW ROWS FEATURES EPOCHS
 //!        [--backend cpu|cuda] [--search exact|approximate] [--runs R]
 //!        [--neighbors K] [--init random|spectral|recursive|auto] [--seed S] [--min-dist D]
-//!        [--trace PATH] [--components N] [--embedding-out PATH]
+//!        [--trace PATH] [--n-components N] [--embedding-out PATH]
 //!        [--optimizer compatibility|adam|momentum]
 //!
-//! `--components` sets `n_components` (default 2). `--embedding-out PATH` writes
+//! `--n-components` sets `n_components` (default 2). `--embedding-out PATH` writes
 //! each run's fitted embedding as raw little-endian f32 row-major bytes to
 //! `PATH.<run>`.
 //!
@@ -87,7 +87,7 @@ fn stage_seconds(events: &[serde_json::Value]) -> Result<BTreeMap<String, Vec<f6
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        return Err("usage: profile_standard_stages INPUT_RAW ROWS FEATURES EPOCHS [--backend cpu|cuda] [--search exact|approximate] [--optimizer compatibility|adam|momentum] [--runs R] [--neighbors K] [--init random|spectral|recursive|auto] [--seed S] [--min-dist D] [--trace PATH] [--components N] [--embedding-out PATH]".into());
+        return Err("usage: profile_standard_stages INPUT_RAW ROWS FEATURES EPOCHS [--backend cpu|cuda] [--search exact|approximate] [--optimizer compatibility|adam|momentum] [--runs R] [--neighbors K] [--init random|spectral|recursive|auto] [--seed S] [--min-dist D] [--trace PATH] [--n-components N] [--embedding-out PATH]".into());
     }
     let rows: usize = args[2].parse()?;
     let features: usize = args[3].parse()?;

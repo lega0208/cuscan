@@ -46,7 +46,6 @@ cudarc = { version = "0.19.10", features = [
   "cuda-version-from-build-system",
   "fallback-latest",
 ], default-features = false }
-faer = { version = "=0.24.4", features = ["npy", "perf-warn", "nightly"] }
 rand = "0.10.3"
 rayon = "1.12.0"
 bytemuck = "1.25.2"

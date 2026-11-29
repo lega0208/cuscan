@@ -3,10 +3,8 @@
 //! The Krylov kernels are deliberately sequential because measured Rayon
 //! dispatch overhead exceeded the work performed per call.
 
+use super::dense::{ColMat, ColRef, dot, gemm_nn_into, gemm_tn, norm2, sym_eig};
 use super::{BaseOperator, Result, UmapError, gaussian};
-use faer::linalg::matmul::dot::inner_prod;
-use faer::linalg::matmul::matmul;
-use faer::{Accum, ColRef, Conj, Mat, MatRef, Par, Side};
 use rand::rngs::StdRng;
 
 const BLOCK_SIZE: usize = 2;
@@ -14,17 +12,16 @@ const BLOCK_SIZE: usize = 2;
 /// Check the reserved basis and projected matrices before block solver allocation.
 pub(super) fn check_buffer_extents(n: usize, max_dim: usize) -> crate::Result<()> {
     let basis = max_dim.min(n.saturating_sub(1 + BLOCK_SIZE));
-    super::check_faer_matrix(n, basis, "spectral block basis")?;
-    super::check_faer_matrix(basis, basis, "spectral projected matrix")?;
+    super::check_host_array(n, basis, size_of::<f64>(), "spectral block basis")?;
+    super::check_host_array(basis, basis, size_of::<f64>(), "spectral projected matrix")?;
     super::check_host_array(n, basis, size_of::<f64>(), "spectral packed block")?;
     if basis != 0 {
-        let req = faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
-            basis,
-            faer::linalg::evd::ComputeEigenvectors::Yes,
-            faer::get_global_parallelism(),
-            faer::Spec::<faer::linalg::evd::SelfAdjointEvdParams, f64>::default(),
-        );
-        super::evd_scratch_bytes(req, "projected EVD scratch")?;
+        super::check_host_array(
+            super::dense::sym_eig_bytes(basis)?,
+            1,
+            1,
+            "spectral projected EVD scratch",
+        )?;
     }
     Ok(())
 }
@@ -32,7 +29,9 @@ const MAX_CYCLES: usize = 300;
 const MAX_RANDOM_REDRAWS: usize = 3;
 const RANK_THRESHOLD: f64 = 1.0e-12;
 const DGKS_ETA: f64 = std::f64::consts::FRAC_1_SQRT_2;
-const RITZ_TOLERANCE: f64 = 1.0e-10;
+// Ritz residual target for restart and confirmation. The confirmation Gram
+// limit and independent post-solve checks are separate.
+const RITZ_TOLERANCE: f64 = 1.0e-7;
 const CLUSTER_RELATIVE_GAP: f64 = 1.0e-6;
 // Bound scratch space while computing Ritz residual norms.
 const RESIDUAL_CHUNK: usize = 4096;
@@ -74,11 +73,11 @@ pub(super) struct Solution {
 // reads all vector coordinates contiguously. Rows retain CSR accumulation order.
 fn apply_into(
     base: BaseOperator<'_>,
-    input: &Mat<f64>,
+    input: ColRef<'_>,
     packed_input: &mut Vec<f64>,
     packed_output: &mut Vec<f64>,
-    output: &mut Mat<f64>,
-) {
+    output: &mut ColMat,
+) -> Result<()> {
     let graph = match base {
         BaseOperator::Sparse(graph) => &graph.normalized,
         BaseOperator::Centroids(graph) => &graph.normalized,
@@ -89,7 +88,7 @@ fn apply_into(
     packed_input.resize(len, 0.0);
     packed_output.resize(len, 0.0);
     for col in 0..width {
-        for (row, value) in input.col_as_slice(col).iter().enumerate() {
+        for (row, value) in input.col(col).iter().enumerate() {
             packed_input[row * width + col] = *value;
         }
     }
@@ -101,12 +100,13 @@ fn apply_into(
         4 => apply_rows::<4>(graph, packed_input, packed_output, 0),
         _ => apply_rows_dynamic(graph, packed_input, packed_output, 0, width),
     }
-    output.resize_with(n, width, |_, _| 0.0);
+    output.try_reshape_zeroed(n, width, "spectral apply output")?;
     for col in 0..width {
-        for (row, value) in output.col_as_slice_mut(col).iter_mut().enumerate() {
+        for (row, value) in output.col_mut(col).iter_mut().enumerate() {
             *value = packed_output[row * width + col];
         }
     }
+    Ok(())
 }
 
 fn apply_rows<const W: usize>(
@@ -158,81 +158,59 @@ fn apply_rows_dynamic(
 
 fn apply_counted(
     base: BaseOperator<'_>,
-    input: &Mat<f64>,
+    input: &ColMat,
     packed_input: &mut Vec<f64>,
     packed_output: &mut Vec<f64>,
-    output: &mut Mat<f64>,
+    output: &mut ColMat,
     stats: &mut Diagnostics,
-) {
+) -> Result<()> {
     #[cfg(all(test, feature = "tracing"))]
     let started = std::time::Instant::now();
-    apply_into(base, input, packed_input, packed_output, output);
+    apply_into(base, input.as_ref(), packed_input, packed_output, output)?;
     stats.column_applies += input.ncols();
     #[cfg(all(test, feature = "tracing"))]
     {
         stats.apply_seconds += started.elapsed().as_secs_f64();
     }
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    inner_prod(
-        ColRef::from_slice(left).transpose(),
-        Conj::No,
-        ColRef::from_slice(right),
-        Conj::No,
-    )
+    Ok(())
 }
 
 fn l2_norm(values: &[f64]) -> f64 {
-    ColRef::from_slice(values).norm_l2()
+    norm2(values)
 }
 
-fn projection_coefficients(basis: &Mat<f64>, candidate: &Mat<f64>) -> Mat<f64> {
-    let mut coefficients = Mat::zeros(basis.ncols(), candidate.ncols());
-    matmul(
-        coefficients.as_mut(),
-        Accum::Replace,
-        basis.as_ref().transpose(),
-        candidate.as_ref(),
-        1.0,
-        Par::Seq,
-    );
-    coefficients
+fn projection_coefficients(basis: &ColMat, candidate: &ColMat) -> Result<ColMat> {
+    let mut coefficients =
+        ColMat::try_zeros(basis.ncols(), candidate.ncols(), "spectral coefficients")?;
+    gemm_tn(basis.as_ref(), candidate.as_ref(), &mut coefficients);
+    Ok(coefficients)
 }
 
-fn project_against_matrix(candidate: &mut Mat<f64>, basis: &Mat<f64>) -> Mat<f64> {
-    let coefficients = projection_coefficients(basis, candidate);
-    matmul(
-        candidate.as_mut(),
-        Accum::Add,
-        basis.as_ref(),
-        coefficients.as_ref(),
-        -1.0,
-        Par::Seq,
-    );
-    coefficients
+fn project_against_matrix(candidate: &mut ColMat, basis: &ColMat) -> Result<ColMat> {
+    let coefficients = projection_coefficients(basis, candidate)?;
+    gemm_nn_into(candidate, basis.as_ref(), coefficients.as_ref(), -1.0, true);
+    Ok(coefficients)
 }
 
 fn project_block(
-    candidates: &mut Mat<f64>,
-    trivial: &Mat<f64>,
-    basis: &Mat<f64>,
+    candidates: &mut ColMat,
+    trivial: &ColMat,
+    basis: &ColMat,
     force_reorthogonalization: bool,
     stats: &mut Diagnostics,
-) -> Mat<f64> {
-    let norms_before = (0..candidates.ncols())
-        .map(|col| l2_norm(candidates.col_as_slice(col)))
-        .collect::<Vec<_>>();
-    let _ = project_against_matrix(candidates, trivial);
+) -> Result<ColMat> {
+    let mut norms_before = super::reserved_vec(candidates.ncols(), "spectral candidate norms")?;
+    norms_before.extend((0..candidates.ncols()).map(|col| l2_norm(candidates.col(col))));
+    let _ = project_against_matrix(candidates, trivial)?;
     // q0 is excluded from H; the coefficients against the basis are accumulated
     // across exactly the CGS passes used to project these candidates.
-    let mut coefficients = project_against_matrix(candidates, basis);
+    let mut coefficients = project_against_matrix(candidates, basis)?;
     let needs_reorthogonalization = force_reorthogonalization
         || (0..candidates.ncols())
-            .any(|col| l2_norm(candidates.col_as_slice(col)) < DGKS_ETA * norms_before[col]);
+            .any(|col| l2_norm(candidates.col(col)) < DGKS_ETA * norms_before[col]);
     if needs_reorthogonalization {
-        let _ = project_against_matrix(candidates, trivial);
-        let second_pass = project_against_matrix(candidates, basis);
+        let _ = project_against_matrix(candidates, trivial)?;
+        let second_pass = project_against_matrix(candidates, basis)?;
         for col in 0..coefficients.ncols() {
             for row in 0..coefficients.nrows() {
                 coefficients[(row, col)] += second_pass[(row, col)];
@@ -242,46 +220,40 @@ fn project_block(
     } else {
         stats.skipped_reorthogonalizations += 1;
     }
-    coefficients
+    Ok(coefficients)
 }
 
-fn modified_gram_schmidt_twice(candidate: &mut Mat<f64>, accepted: &Mat<f64>, count: usize) {
+fn modified_gram_schmidt_twice(candidate: &mut ColMat, accepted: &ColMat, count: usize) {
     for _ in 0..2 {
         for col in 0..count {
-            let coefficient = dot(accepted.col_as_slice(col), candidate.col_as_slice(0));
-            for (target, value) in candidate
-                .col_as_slice_mut(0)
-                .iter_mut()
-                .zip(accepted.col_as_slice(col))
-            {
+            let coefficient = dot(accepted.col(col), candidate.col(0));
+            for (target, value) in candidate.col_mut(0).iter_mut().zip(accepted.col(col)) {
                 *target -= coefficient * value;
             }
         }
     }
 }
 
-fn append_columns(left: &mut Mat<f64>, right: &Mat<f64>) {
-    let first_col = left.ncols();
-    left.resize_with(left.nrows(), first_col + right.ncols(), |row, col| {
-        right[(row, col - first_col)]
-    });
+fn append_columns(left: &mut ColMat, right: &ColMat) -> Result<()> {
+    left.try_append_columns(right.as_ref(), "spectral basis append")
 }
 
-fn append_rayleigh_columns(rayleigh: &mut Mat<f64>, q: &Mat<f64>, aq: &Mat<f64>, old_width: usize) {
+fn append_rayleigh_columns(
+    rayleigh: &mut ColMat,
+    q: &ColMat,
+    aq: &ColMat,
+    old_width: usize,
+) -> Result<()> {
     let width = q.ncols();
     let added = width - old_width;
-    let applied = Mat::from_fn(aq.nrows(), added, |row, col| aq[(row, old_width + col)]);
-    let mut block = Mat::zeros(width, added);
-    matmul(
-        block.as_mut(),
-        Accum::Replace,
-        q.as_ref().transpose(),
-        applied.as_ref(),
-        1.0,
-        Par::Seq,
+    let mut block = ColMat::try_zeros(width, added, "spectral Rayleigh block")?;
+    gemm_tn(
+        q.as_ref(),
+        aq.as_ref().columns(old_width..width),
+        &mut block,
     );
 
-    rayleigh.resize_with(width, width, |_, _| 0.0);
+    rayleigh.try_grow_square_preserving(width, "spectral Rayleigh matrix")?;
     for col in old_width..width {
         for row in 0..old_width {
             let value = block[(row, col - old_width)];
@@ -296,17 +268,18 @@ fn append_rayleigh_columns(rayleigh: &mut Mat<f64>, q: &Mat<f64>, aq: &Mat<f64>,
             rayleigh[(col, row)] = value;
         }
     }
+    Ok(())
 }
 
 fn set_rayleigh_columns_from_coefficients(
-    rayleigh: &mut Mat<f64>,
-    coefficients: &Mat<f64>,
+    rayleigh: &mut ColMat,
+    coefficients: &ColMat,
     block_start: usize,
-) {
+) -> Result<()> {
     // For expansion candidates W = A Q_block, these are Q^T W = H[:, block].
     let width = coefficients.nrows();
     let block_width = coefficients.ncols();
-    rayleigh.resize_with(width, width, |_, _| 0.0);
+    rayleigh.try_grow_square_preserving(width, "spectral Rayleigh matrix")?;
 
     for col in 0..block_width {
         for row in 0..block_start {
@@ -323,9 +296,10 @@ fn set_rayleigh_columns_from_coefficients(
             rayleigh[(block_start + row, block_start + col)] = value;
         }
     }
+    Ok(())
 }
 
-fn symmetrize(matrix: &mut Mat<f64>) {
+fn symmetrize(matrix: &mut ColMat) {
     for row in 0..matrix.nrows() {
         for col in 0..row {
             let value = (matrix[(row, col)] + matrix[(col, row)]) * 0.5;
@@ -335,41 +309,35 @@ fn symmetrize(matrix: &mut Mat<f64>) {
     }
 }
 
-fn rotate_rayleigh(rayleigh: &Mat<f64>, rotation: &Mat<f64>) -> Mat<f64> {
-    let mut intermediate = Mat::zeros(rayleigh.nrows(), rotation.ncols());
-    matmul(
-        intermediate.as_mut(),
-        Accum::Replace,
-        rayleigh.as_ref(),
-        rotation.as_ref(),
-        1.0,
-        Par::Seq,
-    );
-    let mut rotated = Mat::zeros(rotation.ncols(), rotation.ncols());
-    matmul(
-        rotated.as_mut(),
-        Accum::Replace,
-        rotation.as_ref().transpose(),
-        intermediate.as_ref(),
-        1.0,
-        Par::Seq,
-    );
+fn rotate_rayleigh(rayleigh: &ColMat, rotation: ColRef<'_>) -> Result<ColMat> {
+    let mut intermediate = ColMat::try_zeros(
+        rayleigh.nrows(),
+        rotation.ncols(),
+        "spectral Rayleigh intermediate",
+    )?;
+    gemm_nn_into(&mut intermediate, rayleigh.as_ref(), rotation, 1.0, false);
+    let mut rotated = ColMat::try_zeros(
+        rotation.ncols(),
+        rotation.ncols(),
+        "spectral rotated Rayleigh matrix",
+    )?;
+    gemm_tn(rotation, intermediate.as_ref(), &mut rotated);
     symmetrize(&mut rotated);
-    rotated
+    Ok(rotated)
 }
 
 // DGKS-conditional block CGS against q0 and the existing basis, then within-block MGS2.
 // A deficient column is replaced by at most three fresh projected Gaussians.
 fn orthogonalize_candidates(
-    candidates: &Mat<f64>,
-    trivial: &Mat<f64>,
-    basis: &Mat<f64>,
+    candidates: &ColMat,
+    trivial: &ColMat,
+    basis: &ColMat,
     max_columns: usize,
     rng: &mut StdRng,
     stats: &mut Diagnostics,
-) -> Result<Mat<f64>> {
+) -> Result<ColMat> {
     orthogonalize_candidates_with_coefficients(
-        candidates,
+        candidates.as_ref(),
         trivial,
         basis,
         max_columns,
@@ -381,14 +349,14 @@ fn orthogonalize_candidates(
 }
 
 fn orthogonalize_candidates_with_coefficients(
-    candidates: &Mat<f64>,
-    trivial: &Mat<f64>,
-    basis: &Mat<f64>,
+    candidates: ColRef<'_>,
+    trivial: &ColMat,
+    basis: &ColMat,
     max_columns: usize,
     rng: &mut StdRng,
     stats: &mut Diagnostics,
     capture_all_candidate_coefficients: bool,
-) -> Result<(Mat<f64>, Mat<f64>)> {
+) -> Result<(ColMat, ColMat)> {
     if candidates.nrows() == 0
         || candidates.nrows() != trivial.nrows()
         || trivial.ncols() != 1
@@ -401,9 +369,9 @@ fn orthogonalize_candidates_with_coefficients(
         ));
     }
     if candidates
-        .col_as_slice(0)
+        .col(0)
         .iter()
-        .chain((1..candidates.ncols()).flat_map(|col| candidates.col_as_slice(col)))
+        .chain((1..candidates.ncols()).flat_map(|col| candidates.col(col)))
         .any(|value| !value.is_finite())
     {
         return Err(UmapError::Numerical(
@@ -411,34 +379,51 @@ fn orthogonalize_candidates_with_coefficients(
         ));
     }
     let count = candidates.ncols().min(max_columns);
-    let mut projected = Mat::from_fn(candidates.nrows(), count, |row, col| candidates[(row, col)]);
-    let coefficients = project_block(&mut projected, trivial, basis, false, stats);
+    let mut projected = ColMat::try_from_fn(
+        candidates.nrows(),
+        count,
+        "spectral projected candidates",
+        |row, col| candidates.col(col)[row],
+    )?;
+    let coefficients = project_block(&mut projected, trivial, basis, false, stats)?;
     let coefficients = if capture_all_candidate_coefficients && count < candidates.ncols() {
         // Preserve the expansion block's DGKS decision for accepted columns;
         // project any unconsumed tail separately only to populate its H columns.
-        let mut unconsumed = Mat::from_fn(
+        let mut unconsumed = ColMat::try_from_fn(
             candidates.nrows(),
             candidates.ncols() - count,
-            |row, col| candidates[(row, count + col)],
-        );
+            "spectral unconsumed candidates",
+            |row, col| candidates.col(count + col)[row],
+        )?;
         let mut ignored_stats = Diagnostics::default();
         let unconsumed_coefficients =
-            project_block(&mut unconsumed, trivial, basis, false, &mut ignored_stats);
-        Mat::from_fn(basis.ncols(), candidates.ncols(), |row, col| {
-            if col < count {
-                coefficients[(row, col)]
-            } else {
-                unconsumed_coefficients[(row, col - count)]
-            }
-        })
+            project_block(&mut unconsumed, trivial, basis, false, &mut ignored_stats)?;
+        ColMat::try_from_fn(
+            basis.ncols(),
+            candidates.ncols(),
+            "spectral candidate coefficients",
+            |row, col| {
+                if col < count {
+                    coefficients[(row, col)]
+                } else {
+                    unconsumed_coefficients[(row, col - count)]
+                }
+            },
+        )?
     } else {
         coefficients
     };
-    let mut accepted = Mat::zeros(candidates.nrows(), count);
+    let mut accepted =
+        ColMat::try_zeros(candidates.nrows(), count, "spectral accepted candidates")?;
     for col in 0..count {
-        let mut candidate = Mat::from_fn(candidates.nrows(), 1, |row, _| projected[(row, col)]);
+        let mut candidate = ColMat::try_from_fn(
+            candidates.nrows(),
+            1,
+            "spectral candidate column",
+            |row, _| projected[(row, col)],
+        )?;
         modified_gram_schmidt_twice(&mut candidate, &accepted, col);
-        let mut norm = l2_norm(candidate.col_as_slice(0));
+        let mut norm = l2_norm(candidate.col(0));
         if !norm.is_finite() {
             return Err(UmapError::Numerical(
                 "non-finite norm during Krylov orthogonalization".into(),
@@ -456,62 +441,41 @@ fn orthogonalize_candidates_with_coefficients(
             for row in 0..candidate.nrows() {
                 candidate[(row, 0)] = gaussian(rng);
             }
-            if candidate
-                .col_as_slice(0)
-                .iter()
-                .any(|value| !value.is_finite())
-            {
+            if candidate.col(0).iter().any(|value| !value.is_finite()) {
                 return Err(UmapError::Numerical(
                     "non-finite Gaussian Krylov augmentation".into(),
                 ));
             }
-            let _ = project_block(&mut candidate, trivial, basis, true, stats);
+            let _ = project_block(&mut candidate, trivial, basis, true, stats)?;
             modified_gram_schmidt_twice(&mut candidate, &accepted, col);
-            norm = l2_norm(candidate.col_as_slice(0));
+            norm = l2_norm(candidate.col(0));
             if !norm.is_finite() {
                 return Err(UmapError::Numerical(
                     "non-finite augmented Krylov candidate norm".into(),
                 ));
             }
         }
-        for (target, value) in accepted
-            .col_as_slice_mut(col)
-            .iter_mut()
-            .zip(candidate.col_as_slice(0))
-        {
+        for (target, value) in accepted.col_mut(col).iter_mut().zip(candidate.col(0)) {
             *target = value / norm;
         }
     }
     Ok((accepted, coefficients))
 }
 
-fn descending_eigenvectors(eigenvectors: MatRef<'_, f64>) -> Mat<f64> {
+fn descending_eigenvectors(eigenvectors: ColRef<'_>) -> Result<ColMat> {
     let width = eigenvectors.ncols();
-    Mat::from_fn(width, width, |row, col| {
-        eigenvectors[(row, width - 1 - col)]
-    })
+    ColMat::try_from_fn(
+        width,
+        width,
+        "spectral descending eigenvectors",
+        |row, col| eigenvectors.col(width - 1 - col)[row],
+    )
 }
 
-fn leading_columns(matrix: &Mat<f64>, count: usize) -> Mat<f64> {
-    Mat::from_fn(matrix.nrows(), count, |row, col| matrix[(row, col)])
-}
-
-fn rotate(basis: &Mat<f64>, rotation: &Mat<f64>) -> Mat<f64> {
-    let mut output = Mat::zeros(basis.nrows(), rotation.ncols());
-    rotate_into(basis, rotation, &mut output);
-    output
-}
-
-fn rotate_into(basis: &Mat<f64>, rotation: &Mat<f64>, output: &mut Mat<f64>) {
-    output.resize_with(basis.nrows(), rotation.ncols(), |_, _| 0.0);
-    matmul(
-        output.as_mut(),
-        Accum::Replace,
-        basis.as_ref(),
-        rotation.as_ref(),
-        1.0,
-        Par::Seq,
-    );
+fn rotate(basis: &ColMat, rotation: ColRef<'_>, output: &mut ColMat) -> Result<()> {
+    output.try_reshape_zeroed(basis.nrows(), rotation.ncols(), "spectral rotated basis")?;
+    gemm_nn_into(output, basis.as_ref(), rotation, 1.0, false);
+    Ok(())
 }
 
 fn residual_norm(vector: &[f64], applied: &[f64], value: f64) -> f64 {
@@ -531,13 +495,13 @@ fn residual_norm(vector: &[f64], applied: &[f64], value: f64) -> f64 {
 struct ApplyBuffers<'a> {
     packed_input: &'a mut Vec<f64>,
     packed_output: &'a mut Vec<f64>,
-    applied: &'a mut Mat<f64>,
+    applied: &'a mut ColMat,
 }
 
 fn confirm(
     base: BaseOperator<'_>,
     trivial: &[f64],
-    vectors: &Mat<f64>,
+    vectors: ColRef<'_>,
     values: &[f64],
     count: usize,
     buffers: &mut ApplyBuffers<'_>,
@@ -561,13 +525,13 @@ fn confirm(
         buffers.packed_input,
         buffers.packed_output,
         buffers.applied,
-    );
+    )?;
     stats.column_applies += count;
     let mut max_residual = 0.0_f64;
     let mut valid = true;
     for (col, &value) in values.iter().take(count).enumerate() {
-        let vector = tested.col_as_slice(col);
-        let ax = buffers.applied.col_as_slice(col);
+        let vector = tested.col(col);
+        let ax = buffers.applied.col(col);
         if vector
             .iter()
             .chain(ax)
@@ -594,7 +558,7 @@ fn confirm(
         }
         valid &= trivial_gram.abs() <= 1.0e-12;
         for other in 0..count {
-            let gram = dot(vector, tested.col_as_slice(other));
+            let gram = dot(vector, tested.col(other));
             if !gram.is_finite() {
                 return Err(UmapError::Numerical(
                     "non-finite Ritz Gram entry during confirmation".into(),
@@ -641,11 +605,8 @@ pub(super) fn solve(
             "spectral max basis {max_basis} cannot reserve {minimum_basis} required columns"
         )));
     }
-    let mut trivial = base
-        .degrees()
-        .iter()
-        .map(|degree| degree.sqrt())
-        .collect::<Vec<_>>();
+    let mut trivial = super::reserved_vec(n, "spectral trivial vector")?;
+    trivial.extend(base.degrees().iter().map(|degree| degree.sqrt()));
     if trivial.iter().any(|value| !value.is_finite()) {
         return Err(UmapError::Numerical(
             "non-finite locked trivial eigenvector".into(),
@@ -660,40 +621,33 @@ pub(super) fn solve(
     for value in &mut trivial {
         *value /= trivial_norm;
     }
-    let trivial_column = Mat::from_fn(n, 1, |row, _| trivial[row]);
+    let trivial_column =
+        ColMat::try_from_fn(n, 1, "spectral trivial column", |row, _| trivial[row])?;
 
     let mut stats = Diagnostics::default();
-    let initial = Mat::from_fn(n, BLOCK_SIZE, |_, _| gaussian(rng));
+    let initial = ColMat::try_from_fn(n, BLOCK_SIZE, "spectral initial candidates", |_, _| {
+        gaussian(rng)
+    })?;
     #[cfg(all(test, feature = "tracing"))]
     let started = std::time::Instant::now();
     let mut q = orthogonalize_candidates(
         &initial,
         &trivial_column,
-        &Mat::zeros(n, 0),
+        &ColMat::try_zeros(n, 0, "spectral empty basis")?,
         BLOCK_SIZE,
         rng,
         &mut stats,
     )?;
-    q.try_reserve(n, max_basis)
-        .map_err(|error| UmapError::Memory(format!("spectral basis: {error:?}")))?;
-    let mut aq = Mat::zeros(n, 0);
-    aq.try_reserve(n, max_basis)
-        .map_err(|error| UmapError::Memory(format!("spectral applied basis: {error:?}")))?;
-    let mut q_rotation_scratch = Mat::zeros(n, 0);
-    q_rotation_scratch
-        .try_reserve(n, max_basis)
-        .map_err(|error| UmapError::Memory(format!("spectral rotation scratch: {error:?}")))?;
-    let mut aq_rotation_scratch = Mat::zeros(n, 0);
-    aq_rotation_scratch
-        .try_reserve(n, max_basis)
-        .map_err(|error| {
-            UmapError::Memory(format!("spectral applied rotation scratch: {error:?}"))
-        })?;
-    let mut applied_scratch = Mat::zeros(n, 0);
-    applied_scratch
-        .try_reserve(n, max_basis)
-        .map_err(|error| UmapError::Memory(format!("spectral applied scratch: {error:?}")))?;
-    let mut rayleigh = Mat::zeros(0, 0);
+    drop(initial);
+    q.try_reserve_columns(max_basis, "spectral basis")?;
+    let mut aq = ColMat::try_with_capacity(n, max_basis, "spectral applied basis")?;
+    let mut q_rotation_scratch =
+        ColMat::try_with_capacity(n, max_basis, "spectral rotation scratch")?;
+    let mut aq_rotation_scratch =
+        ColMat::try_with_capacity(n, max_basis, "spectral applied rotation scratch")?;
+    let mut applied_scratch = ColMat::try_with_capacity(n, max_basis, "spectral applied scratch")?;
+    let mut rayleigh = ColMat::try_with_capacity(max_basis, max_basis, "spectral Rayleigh matrix")?;
+    rayleigh.try_reshape_zeroed(0, 0, "spectral Rayleigh matrix")?;
     let packed_len = n
         .checked_mul(max_basis)
         .ok_or(UmapError::Overflow("spectral packed block"))?;
@@ -710,11 +664,11 @@ pub(super) fn solve(
         &mut packed_output,
         &mut applied_scratch,
         &mut stats,
-    );
-    append_columns(&mut aq, &applied_scratch);
+    )?;
+    append_columns(&mut aq, &applied_scratch)?;
     #[cfg(all(test, feature = "tracing"))]
     let rayleigh_started = std::time::Instant::now();
-    append_rayleigh_columns(&mut rayleigh, &q, &aq, 0);
+    append_rayleigh_columns(&mut rayleigh, &q, &aq, 0)?;
     #[cfg(all(test, feature = "tracing"))]
     {
         stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -727,13 +681,13 @@ pub(super) fn solve(
         let remaining = max_basis - q.ncols();
         let next_width = remaining.min(BLOCK_SIZE);
         let augmentations_before = stats.augmentations;
-        let frontier = Mat::from_fn(n, frontier_width, |row, col| {
-            aq[(row, frontier_start + col)]
-        });
+        let frontier = aq
+            .as_ref()
+            .columns(frontier_start..frontier_start + frontier_width);
         #[cfg(all(test, feature = "tracing"))]
         let started = std::time::Instant::now();
         let (next, coefficients) = orthogonalize_candidates_with_coefficients(
-            &frontier,
+            frontier,
             &trivial_column,
             &q,
             next_width,
@@ -745,11 +699,11 @@ pub(super) fn solve(
         {
             stats.orthogonalization_seconds += started.elapsed().as_secs_f64();
         }
-        set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start);
+        set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start)?;
         frontier_start = q.ncols();
         frontier_width = next.ncols();
         let old_width = q.ncols();
-        append_columns(&mut q, &next);
+        append_columns(&mut q, &next)?;
         apply_counted(
             base,
             &next,
@@ -757,15 +711,15 @@ pub(super) fn solve(
             &mut packed_output,
             &mut applied_scratch,
             &mut stats,
-        );
-        append_columns(&mut aq, &applied_scratch);
+        )?;
+        append_columns(&mut aq, &applied_scratch)?;
         final_block_rayleigh_explicit = stats.augmentations != augmentations_before;
         if final_block_rayleigh_explicit {
             // A Gaussian redraw was not formed from the previous A-image block,
             // so compute this appended block's H columns explicitly.
             #[cfg(all(test, feature = "tracing"))]
             let rayleigh_started = std::time::Instant::now();
-            append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width);
+            append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width)?;
             #[cfg(all(test, feature = "tracing"))]
             {
                 stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -777,7 +731,7 @@ pub(super) fn solve(
         let final_block_start = q.ncols() - frontier_width;
         #[cfg(all(test, feature = "tracing"))]
         let rayleigh_started = std::time::Instant::now();
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start);
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start)?;
         #[cfg(all(test, feature = "tracing"))]
         {
             stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -795,28 +749,23 @@ pub(super) fn solve(
                 "malformed full Rayleigh projection dimensions".into(),
             ));
         }
-        if (0..q.ncols()).any(|col| {
-            projected
-                .col_as_slice(col)
-                .iter()
-                .any(|value| !value.is_finite())
-        }) {
+        if (0..q.ncols()).any(|col| projected.col(col).iter().any(|value| !value.is_finite())) {
             return Err(UmapError::Numerical(
                 "non-finite full Rayleigh projection".into(),
             ));
         }
-        let eigen = projected.self_adjoint_eigen(Side::Lower).map_err(|error| {
-            UmapError::Numerical(format!("projected spectral EVD failed: {error:?}"))
-        })?;
+        let eigen = sym_eig(projected.as_ref())?;
         let width = q.ncols();
-        if eigen.S().dim() != width || eigen.U().nrows() != width || eigen.U().ncols() != width {
+        if eigen.values.len() != width
+            || eigen.vectors.nrows() != width
+            || eigen.vectors.ncols() != width
+        {
             return Err(UmapError::Numerical(
                 "malformed projected spectral EVD dimensions".into(),
             ));
         }
-        let values = (0..width)
-            .map(|index| eigen.S()[width - 1 - index])
-            .collect::<Vec<_>>();
+        let mut values = eigen.values;
+        values.reverse();
         if values.iter().any(|value| !value.is_finite()) {
             return Err(UmapError::Numerical(
                 "non-finite spectral Ritz value".into(),
@@ -827,7 +776,7 @@ pub(super) fn solve(
                 "spectral Ritz values outside the shifted [0,2] spectrum".into(),
             ));
         }
-        let rotation = descending_eigenvectors(eigen.U());
+        let rotation = descending_eigenvectors(eigen.vectors.as_ref())?;
         let boundary = values[wanted - 1];
         let cluster_end = (wanted..width)
             .find(|&index| {
@@ -836,20 +785,24 @@ pub(super) fn solve(
             .unwrap_or(width);
         stats.cluster_end = cluster_end;
         let residual_search_end = cluster_end.saturating_add(BLOCK_SIZE).min(width);
-        let ritz_rotation = leading_columns(&rotation, residual_search_end);
-        let ritz_vectors = rotate(&q, &ritz_rotation);
-        let ritz_applied = rotate(&aq, &ritz_rotation);
-        let mut residual_vectors = Mat::zeros(n, residual_search_end);
-        let residuals = (0..residual_search_end)
-            .map(|col| {
-                let vector = ritz_vectors.col_as_slice(col);
-                let applied = ritz_applied.col_as_slice(col);
-                for row in 0..n {
-                    residual_vectors[(row, col)] = applied[row] - values[col] * vector[row];
-                }
-                l2_norm(residual_vectors.col_as_slice(col))
-            })
-            .collect::<Vec<_>>();
+        let ritz_rotation = rotation.as_ref().leading(residual_search_end);
+        let mut ritz_vectors =
+            ColMat::try_with_capacity(n, residual_search_end, "spectral Ritz vectors")?;
+        let mut ritz_applied =
+            ColMat::try_with_capacity(n, residual_search_end, "spectral applied Ritz vectors")?;
+        rotate(&q, ritz_rotation, &mut ritz_vectors)?;
+        rotate(&aq, ritz_rotation, &mut ritz_applied)?;
+        let mut residual_vectors =
+            ColMat::try_zeros(n, residual_search_end, "spectral residual vectors")?;
+        let mut residuals = super::reserved_vec(residual_search_end, "spectral residual norms")?;
+        for (col, &value) in values.iter().take(residual_search_end).enumerate() {
+            let vector = ritz_vectors.col(col);
+            let applied = ritz_applied.col(col);
+            for row in 0..n {
+                residual_vectors[(row, col)] = applied[row] - value * vector[row];
+            }
+            residuals.push(l2_norm(residual_vectors.col(col)));
+        }
         if residuals.iter().any(|residual| !residual.is_finite()) {
             return Err(UmapError::Numerical(
                 "non-finite cached spectral Ritz residual".into(),
@@ -870,13 +823,12 @@ pub(super) fn solve(
         if cluster_end < width && cached_max_residual <= RITZ_TOLERANCE {
             #[cfg(all(test, feature = "tracing"))]
             let started = std::time::Instant::now();
-            let vectors = leading_columns(&ritz_vectors, cluster_end);
             #[cfg(all(test, feature = "tracing"))]
             let confirmation_before = stats.confirmation_seconds;
             let confirmed = confirm(
                 base,
                 &trivial,
-                &vectors,
+                ritz_vectors.as_ref().leading(cluster_end),
                 &values,
                 cluster_end,
                 &mut ApplyBuffers {
@@ -892,7 +844,9 @@ pub(super) fn solve(
                 stats.eig_seconds += started.elapsed().as_secs_f64() - confirmation_elapsed;
             }
             if confirmed {
-                let mut applied_trivial = vec![0.0; n];
+                let mut applied_trivial =
+                    super::reserved_vec(n, "spectral applied trivial vector")?;
+                applied_trivial.resize(n, 0.0);
                 base.shifted_apply(&trivial, &mut applied_trivial);
                 let trivial_value = dot(&trivial, &applied_trivial);
                 if !trivial_value.is_finite() {
@@ -900,9 +854,12 @@ pub(super) fn solve(
                         "non-finite locked trivial eigenvalue".into(),
                     ));
                 }
-                let mut pairs = vec![(trivial_value, trivial)];
+                let mut pairs = super::reserved_vec(requested, "spectral eigenpairs")?;
+                pairs.push((trivial_value, trivial));
                 for (col, &value) in values.iter().take(wanted).enumerate() {
-                    pairs.push((value, vectors.col_as_slice(col).to_vec()));
+                    let mut vector = super::reserved_vec(n, "spectral returned Ritz vector")?;
+                    vector.extend_from_slice(ritz_vectors.col(col));
+                    pairs.push((value, vector));
                 }
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -934,26 +891,32 @@ pub(super) fn solve(
 
         #[cfg(all(test, feature = "tracing"))]
         let started = std::time::Instant::now();
-        let keep_rotation = leading_columns(&rotation, keep);
-        rotate_into(&q, &keep_rotation, &mut q_rotation_scratch);
-        rotate_into(&aq, &keep_rotation, &mut aq_rotation_scratch);
+        let keep_rotation = rotation.as_ref().leading(keep);
+        rotate(&q, keep_rotation, &mut q_rotation_scratch)?;
+        rotate(&aq, keep_rotation, &mut aq_rotation_scratch)?;
         std::mem::swap(&mut q, &mut q_rotation_scratch);
         std::mem::swap(&mut aq, &mut aq_rotation_scratch);
         #[cfg(all(test, feature = "tracing"))]
         let rayleigh_started = std::time::Instant::now();
-        rayleigh = rotate_rayleigh(&rayleigh, &keep_rotation);
+        let rotated = rotate_rayleigh(&rayleigh, keep_rotation)?;
+        rayleigh.try_reshape_zeroed(keep, keep, "spectral Rayleigh matrix")?;
+        for col in 0..keep {
+            rayleigh.col_mut(col).copy_from_slice(rotated.col(col));
+        }
+        drop(rotated);
         #[cfg(all(test, feature = "tracing"))]
         {
             stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
         }
         let restart_width = BLOCK_SIZE;
-        let mut residual_block = Mat::zeros(n, restart_width);
+        let mut residual_block =
+            ColMat::try_zeros(n, restart_width, "spectral restart residual block")?;
         let mut residual_count = 0;
         for (col, &residual) in residuals.iter().take(residual_search_end).enumerate() {
             if residual > RITZ_TOLERANCE && residual_count < restart_width {
                 residual_block
-                    .col_as_slice_mut(residual_count)
-                    .copy_from_slice(residual_vectors.col_as_slice(col));
+                    .col_mut(residual_count)
+                    .copy_from_slice(residual_vectors.col(col));
                 residual_count += 1;
             }
         }
@@ -981,7 +944,7 @@ pub(super) fn solve(
         {
             stats.orthogonalization_seconds += started.elapsed().as_secs_f64();
         }
-        append_columns(&mut q, &frontier);
+        append_columns(&mut q, &frontier)?;
         apply_counted(
             base,
             &frontier,
@@ -989,12 +952,12 @@ pub(super) fn solve(
             &mut packed_output,
             &mut applied_scratch,
             &mut stats,
-        );
-        append_columns(&mut aq, &applied_scratch);
+        )?;
+        append_columns(&mut aq, &applied_scratch)?;
         // Restart candidates are Ritz residuals or Gaussian fills, not prior A-images.
         #[cfg(all(test, feature = "tracing"))]
         let rayleigh_started = std::time::Instant::now();
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, keep);
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, keep)?;
         #[cfg(all(test, feature = "tracing"))]
         {
             stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -1007,13 +970,13 @@ pub(super) fn solve(
             let remaining = max_basis - q.ncols();
             let next_width = remaining.min(BLOCK_SIZE);
             let augmentations_before = stats.augmentations;
-            let expansion = Mat::from_fn(n, frontier_width, |row, col| {
-                aq[(row, frontier_start + col)]
-            });
+            let expansion = aq
+                .as_ref()
+                .columns(frontier_start..frontier_start + frontier_width);
             #[cfg(all(test, feature = "tracing"))]
             let started = std::time::Instant::now();
             let (next, coefficients) = orthogonalize_candidates_with_coefficients(
-                &expansion,
+                expansion,
                 &trivial_column,
                 &q,
                 next_width,
@@ -1025,11 +988,11 @@ pub(super) fn solve(
             {
                 stats.orthogonalization_seconds += started.elapsed().as_secs_f64();
             }
-            set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start);
+            set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start)?;
             frontier_start = q.ncols();
             frontier_width = next.ncols();
             let old_width = q.ncols();
-            append_columns(&mut q, &next);
+            append_columns(&mut q, &next)?;
             apply_counted(
                 base,
                 &next,
@@ -1037,14 +1000,14 @@ pub(super) fn solve(
                 &mut packed_output,
                 &mut applied_scratch,
                 &mut stats,
-            );
-            append_columns(&mut aq, &applied_scratch);
+            )?;
+            append_columns(&mut aq, &applied_scratch)?;
             final_block_rayleigh_explicit = stats.augmentations != augmentations_before;
             if final_block_rayleigh_explicit {
                 // Redrawn columns were not formed from the previous A-image block.
                 #[cfg(all(test, feature = "tracing"))]
                 let rayleigh_started = std::time::Instant::now();
-                append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width);
+                append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width)?;
                 #[cfg(all(test, feature = "tracing"))]
                 {
                     stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -1056,7 +1019,7 @@ pub(super) fn solve(
             let final_block_start = q.ncols() - frontier_width;
             #[cfg(all(test, feature = "tracing"))]
             let rayleigh_started = std::time::Instant::now();
-            append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start);
+            append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start)?;
             #[cfg(all(test, feature = "tracing"))]
             {
                 stats.rayleigh_seconds += rayleigh_started.elapsed().as_secs_f64();
@@ -1072,6 +1035,14 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
 
+    fn zeros(rows: usize, cols: usize) -> ColMat {
+        ColMat::try_zeros(rows, cols, "spectral test").unwrap()
+    }
+
+    fn matrix(rows: usize, cols: usize, f: impl FnMut(usize, usize) -> f64) -> ColMat {
+        ColMat::try_from_fn(rows, cols, "spectral test", f).unwrap()
+    }
+
     fn trivial(graph: &SparseGraph) -> Vec<f64> {
         let mut q0 = graph
             .degrees
@@ -1085,92 +1056,17 @@ mod tests {
         q0
     }
 
-    fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
-        let mut sum = 0.0;
-        let mut correction = 0.0;
-        for value in values {
-            let next = sum + value;
-            correction += if sum.abs() >= value.abs() {
-                (sum - next) + value
-            } else {
-                (value - next) + sum
-            };
-            sum = next;
-        }
-        sum + correction
-    }
-
-    #[test]
-    fn faer_simd_dot_and_norm_cover_tails_offsets_and_cancellation() {
-        for length in [1, 3, 7, 17, 65, 4099] {
-            let mut aligned_dot_bits = None;
-            let mut aligned_norm_bits = None;
-            for left_offset in 0..4 {
-                for right_offset in 0..4 {
-                    let mut left_storage = vec![0.0; length + 4];
-                    let mut right_storage = vec![0.0; length + 4];
-                    for index in 0..length {
-                        left_storage[left_offset + index] = match index % 7 {
-                            0 => 1.0e8,
-                            1 => -1.0e8,
-                            2 => 1.0,
-                            3 => -1.0,
-                            4 => 1.0e-8,
-                            5 => -2.0e-8,
-                            _ => 0.25,
-                        };
-                        right_storage[right_offset + index] = 1.0 + (index % 13) as f64 * 1.0e-4;
-                    }
-                    let left = &left_storage[left_offset..left_offset + length];
-                    let right = &right_storage[right_offset..right_offset + length];
-                    let expected_dot =
-                        compensated_sum(left.iter().zip(right).map(|(&a, &b)| a * b));
-                    let absolute_products = left
-                        .iter()
-                        .zip(right)
-                        .map(|(&a, &b)| (a * b).abs())
-                        .sum::<f64>();
-                    let actual_dot = dot(left, right);
-                    assert!(
-                        (actual_dot - expected_dot).abs() <= 2.0e-14 * absolute_products.max(1.0),
-                        "dot mismatch at length {length} and offsets {left_offset}/{right_offset}"
-                    );
-                    assert_eq!(actual_dot.to_bits(), dot(left, right).to_bits());
-                    if let Some(expected_bits) = aligned_dot_bits {
-                        assert_eq!(actual_dot.to_bits(), expected_bits);
-                    } else {
-                        aligned_dot_bits = Some(actual_dot.to_bits());
-                    }
-
-                    let expected_norm =
-                        compensated_sum(left.iter().map(|value| value * value)).sqrt();
-                    let actual_norm = l2_norm(left);
-                    assert!(
-                        (actual_norm - expected_norm).abs() <= 3.0e-14 * expected_norm.max(1.0),
-                        "norm mismatch at length {length} and offset {left_offset}"
-                    );
-                    assert_eq!(actual_norm.to_bits(), l2_norm(left).to_bits());
-                    if let Some(expected_bits) = aligned_norm_bits {
-                        assert_eq!(actual_norm.to_bits(), expected_bits);
-                    } else {
-                        aligned_norm_bits = Some(actual_norm.to_bits());
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn projection_coefficients_match_scalar_reference_and_repeat_exactly() {
         let n = 4099;
-        let basis = Mat::from_fn(n, 5, |row, col| {
+        let basis = matrix(n, 5, |row, col| {
             1.0 + ((row * 17 + col * 11) % 101) as f64 * 1.0e-4
         });
-        let candidates = Mat::from_fn(n, 2, |row, col| {
+        let candidates = matrix(n, 2, |row, col| {
             0.5 + ((row * 7 + col * 19) % 97) as f64 * 1.0e-4
         });
-        let first = projection_coefficients(&basis, &candidates);
-        let second = projection_coefficients(&basis, &candidates);
+        let first = projection_coefficients(&basis, &candidates).unwrap();
+        let second = projection_coefficients(&basis, &candidates).unwrap();
         for candidate_col in 0..candidates.ncols() {
             for basis_col in 0..basis.ncols() {
                 let expected = (0..n)
@@ -1193,14 +1089,14 @@ mod tests {
     fn rank_breakdown_redraws_and_keeps_locked_trivial_complement() {
         let n = 16;
         let q0 = vec![1.0 / (n as f64).sqrt(); n];
-        let q0_matrix = Mat::from_fn(n, 1, |row, _| q0[row]);
-        let candidates = Mat::from_fn(n, BLOCK_SIZE, |row, _| row as f64);
+        let q0_matrix = matrix(n, 1, |row, _| q0[row]);
+        let candidates = matrix(n, BLOCK_SIZE, |row, _| row as f64);
         let mut rng = StdRng::seed_from_u64(71);
         let mut stats = Diagnostics::default();
         let q = orthogonalize_candidates(
             &candidates,
             &q0_matrix,
-            &Mat::zeros(n, 0),
+            &zeros(n, 0),
             BLOCK_SIZE,
             &mut rng,
             &mut stats,
@@ -1208,12 +1104,10 @@ mod tests {
         .unwrap();
         assert!(stats.augmentations > 0);
         for col in 0..BLOCK_SIZE {
-            assert!(dot(&q0, q.col_as_slice(col)).abs() < 1.0e-12);
+            assert!(dot(&q0, q.col(col)).abs() < 1.0e-12);
             for other in 0..BLOCK_SIZE {
                 let expected = if col == other { 1.0 } else { 0.0 };
-                assert!(
-                    (dot(q.col_as_slice(col), q.col_as_slice(other)) - expected).abs() < 1.0e-12
-                );
+                assert!((dot(q.col(col), q.col(other)) - expected).abs() < 1.0e-12);
             }
         }
     }
@@ -1227,18 +1121,18 @@ mod tests {
         for value in &mut q0 {
             *value /= q0_norm;
         }
-        let trivial = Mat::from_fn(n, 1, |row, _| q0[row]);
-        let seed = Mat::from_fn(n, 3, |_, _| gaussian(&mut rng));
+        let trivial = matrix(n, 1, |row, _| q0[row]);
+        let seed = matrix(n, 3, |_, _| gaussian(&mut rng));
         let basis = orthogonalize_candidates(
             &seed,
             &trivial,
-            &Mat::zeros(n, 0),
+            &zeros(n, 0),
             3,
             &mut rng,
             &mut Diagnostics::default(),
         )
         .unwrap();
-        let candidates = Mat::from_fn(n, 2, |row, col| {
+        let candidates = matrix(n, 2, |row, col| {
             if col == 0 {
                 basis[(row, 0)] + gaussian(&mut rng) * 1.0e-9
             } else {
@@ -1252,16 +1146,16 @@ mod tests {
         assert!(stats.reorthogonalizations > 0);
         for col in 0..basis.ncols() + q.ncols() {
             let vector = if col < basis.ncols() {
-                basis.col_as_slice(col)
+                basis.col(col)
             } else {
-                q.col_as_slice(col - basis.ncols())
+                q.col(col - basis.ncols())
             };
             assert!(dot(&q0, vector).abs() <= 1.0e-12);
             for other in 0..basis.ncols() + q.ncols() {
                 let other_vector = if other < basis.ncols() {
-                    basis.col_as_slice(other)
+                    basis.col(other)
                 } else {
-                    q.col_as_slice(other - basis.ncols())
+                    q.col(other - basis.ncols())
                 };
                 let expected = if col == other { 1.0 } else { 0.0 };
                 assert!((dot(vector, other_vector) - expected).abs() <= 1.0e-12);
@@ -1271,14 +1165,14 @@ mod tests {
 
     #[test]
     fn nonfinite_candidate_fails_immediately() {
-        let candidates = Mat::from_fn(8, 1, |row, _| if row == 3 { f64::NAN } else { 0.5 });
-        let q0 = Mat::from_fn(8, 1, |_, _| 1.0 / 8.0_f64.sqrt());
+        let candidates = matrix(8, 1, |row, _| if row == 3 { f64::NAN } else { 0.5 });
+        let q0 = matrix(8, 1, |_, _| 1.0 / 8.0_f64.sqrt());
         let mut rng = StdRng::seed_from_u64(3);
         assert!(
             orthogonalize_candidates(
                 &candidates,
                 &q0,
-                &Mat::zeros(8, 0),
+                &zeros(8, 0),
                 1,
                 &mut rng,
                 &mut Diagnostics::default(),
@@ -1307,13 +1201,13 @@ mod tests {
         for graph in [&path, &cycle] {
             let base = BaseOperator::Sparse(graph);
             let q0 = trivial(graph);
-            let q0_matrix = Mat::from_fn(n, 1, |row, _| q0[row]);
+            let q0_matrix = matrix(n, 1, |row, _| q0[row]);
             let mut rng = StdRng::seed_from_u64(29);
-            let candidates = Mat::from_fn(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
+            let candidates = matrix(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
             let q = orthogonalize_candidates(
                 &candidates,
                 &q0_matrix,
-                &Mat::zeros(n, 0),
+                &zeros(n, 0),
                 BLOCK_SIZE,
                 &mut rng,
                 &mut Diagnostics::default(),
@@ -1321,14 +1215,20 @@ mod tests {
             .unwrap();
             let mut packed_input = Vec::with_capacity(n * BLOCK_SIZE);
             let mut packed_output = Vec::with_capacity(n * BLOCK_SIZE);
-            let mut cached = Mat::zeros(n, 0);
-            apply_into(base, &q, &mut packed_input, &mut packed_output, &mut cached);
+            let mut cached = zeros(n, 0);
+            apply_into(
+                base,
+                q.as_ref(),
+                &mut packed_input,
+                &mut packed_output,
+                &mut cached,
+            )
+            .unwrap();
             for col in 0..BLOCK_SIZE {
                 let mut fresh = vec![0.0; n];
-                base.shifted_apply(q.col_as_slice(col), &mut fresh);
-                let cached_residual =
-                    residual_norm(q.col_as_slice(col), cached.col_as_slice(col), 1.0);
-                let fresh_residual = residual_norm(q.col_as_slice(col), &fresh, 1.0);
+                base.shifted_apply(q.col(col), &mut fresh);
+                let cached_residual = residual_norm(q.col(col), cached.col(col), 1.0);
+                let fresh_residual = residual_norm(q.col(col), &fresh, 1.0);
                 assert!((cached_residual - fresh_residual).abs() <= 1.0e-14);
                 for row in 0..n {
                     assert!((cached[(row, col)] - fresh[row]).abs() <= 1.0e-14);
@@ -1349,14 +1249,14 @@ mod tests {
         .unwrap();
         let base = BaseOperator::Sparse(&graph);
         let q0 = trivial(&graph);
-        let trivial = Mat::from_fn(n, 1, |row, _| q0[row]);
+        let trivial = matrix(n, 1, |row, _| q0[row]);
         let mut rng = StdRng::seed_from_u64(812);
         let mut stats = Diagnostics::default();
-        let initial = Mat::from_fn(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
+        let initial = matrix(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
         let mut q = orthogonalize_candidates(
             &initial,
             &trivial,
-            &Mat::zeros(n, 0),
+            &zeros(n, 0),
             BLOCK_SIZE,
             &mut rng,
             &mut stats,
@@ -1364,105 +1264,124 @@ mod tests {
         .unwrap();
         let mut packed_input = Vec::with_capacity(n * BLOCK_SIZE);
         let mut packed_output = Vec::with_capacity(n * BLOCK_SIZE);
-        let mut aq = Mat::zeros(n, 0);
-        let mut applied = Mat::zeros(n, 0);
+        let mut aq = zeros(n, 0);
+        let mut applied = zeros(n, 0);
         apply_into(
             base,
-            &q,
+            q.as_ref(),
             &mut packed_input,
             &mut packed_output,
             &mut applied,
-        );
-        append_columns(&mut aq, &applied);
-        let mut rayleigh = Mat::zeros(0, 0);
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, 0);
+        )
+        .unwrap();
+        append_columns(&mut aq, &applied).unwrap();
+        let mut rayleigh = zeros(0, 0);
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, 0).unwrap();
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
 
         for _ in 0..3 {
             let frontier_start = aq.ncols() - BLOCK_SIZE;
-            let frontier = Mat::from_fn(n, BLOCK_SIZE, |row, col| aq[(row, frontier_start + col)]);
+            let frontier = matrix(n, BLOCK_SIZE, |row, col| aq[(row, frontier_start + col)]);
             let (next, coefficients) = orthogonalize_candidates_with_coefficients(
-                &frontier, &trivial, &q, BLOCK_SIZE, &mut rng, &mut stats, true,
+                frontier.as_ref(),
+                &trivial,
+                &q,
+                BLOCK_SIZE,
+                &mut rng,
+                &mut stats,
+                true,
             )
             .unwrap();
-            set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start);
+            set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start)
+                .unwrap();
             assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
-            append_columns(&mut q, &next);
+            append_columns(&mut q, &next).unwrap();
             apply_into(
                 base,
-                &next,
+                next.as_ref(),
                 &mut packed_input,
                 &mut packed_output,
                 &mut applied,
-            );
-            append_columns(&mut aq, &applied);
+            )
+            .unwrap();
+            append_columns(&mut aq, &applied).unwrap();
         }
         let final_block_start = q.ncols() - BLOCK_SIZE;
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start);
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, final_block_start).unwrap();
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
 
-        let eigen = rayleigh.self_adjoint_eigen(Side::Lower).unwrap();
-        let rotation = descending_eigenvectors(eigen.U());
-        let keep_rotation = leading_columns(&rotation, 4);
-        q = rotate(&q, &keep_rotation);
-        aq = rotate(&aq, &keep_rotation);
-        rayleigh = rotate_rayleigh(&rayleigh, &keep_rotation);
+        let eigen = sym_eig(rayleigh.as_ref()).unwrap();
+        let rotation = descending_eigenvectors(eigen.vectors.as_ref()).unwrap();
+        let keep_rotation = rotation.as_ref().leading(4);
+        let mut q_rotated = zeros(0, 0);
+        rotate(&q, keep_rotation, &mut q_rotated).unwrap();
+        let mut aq_rotated = zeros(0, 0);
+        rotate(&aq, keep_rotation, &mut aq_rotated).unwrap();
+        rayleigh = rotate_rayleigh(&rayleigh, keep_rotation).unwrap();
+        q = q_rotated;
+        aq = aq_rotated;
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
 
-        let restart = Mat::from_fn(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
+        let restart = matrix(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
         let frontier =
             orthogonalize_candidates(&restart, &trivial, &q, BLOCK_SIZE, &mut rng, &mut stats)
                 .unwrap();
-        append_columns(&mut q, &frontier);
+        append_columns(&mut q, &frontier).unwrap();
         apply_into(
             base,
-            &frontier,
+            frontier.as_ref(),
             &mut packed_input,
             &mut packed_output,
             &mut applied,
-        );
-        append_columns(&mut aq, &applied);
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, 4);
+        )
+        .unwrap();
+        append_columns(&mut aq, &applied).unwrap();
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, 4).unwrap();
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
 
         let frontier_start = 4;
-        let expansion = Mat::from_fn(n, BLOCK_SIZE, |row, col| aq[(row, frontier_start + col)]);
+        let expansion = matrix(n, BLOCK_SIZE, |row, col| aq[(row, frontier_start + col)]);
         let (next, coefficients) = orthogonalize_candidates_with_coefficients(
-            &expansion, &trivial, &q, BLOCK_SIZE, &mut rng, &mut stats, true,
+            expansion.as_ref(),
+            &trivial,
+            &q,
+            BLOCK_SIZE,
+            &mut rng,
+            &mut stats,
+            true,
         )
         .unwrap();
-        set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start);
+        set_rayleigh_columns_from_coefficients(&mut rayleigh, &coefficients, frontier_start)
+            .unwrap();
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
         let old_width = q.ncols();
-        append_columns(&mut q, &next);
+        append_columns(&mut q, &next).unwrap();
         apply_into(
             base,
-            &next,
+            next.as_ref(),
             &mut packed_input,
             &mut packed_output,
             &mut applied,
-        );
-        append_columns(&mut aq, &applied);
-        append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width);
+        )
+        .unwrap();
+        append_columns(&mut aq, &applied).unwrap();
+        append_rayleigh_columns(&mut rayleigh, &q, &aq, old_width).unwrap();
         assert_rayleigh_matches_fresh(&q, &aq, &rayleigh);
     }
 
-    fn assert_rayleigh_matches_fresh(q: &Mat<f64>, aq: &Mat<f64>, rayleigh: &Mat<f64>) {
-        let mut fresh = Mat::zeros(q.ncols(), q.ncols());
-        matmul(
-            fresh.as_mut(),
-            Accum::Replace,
-            q.as_ref().transpose(),
-            aq.as_ref(),
-            1.0,
-            Par::Seq,
-        );
-        symmetrize(&mut fresh);
+    // Independent scalar triple loop for QᵀAQ; deliberately not gemm_tn.
+    fn assert_rayleigh_matches_fresh(q: &ColMat, aq: &ColMat, rayleigh: &ColMat) {
+        let width = q.ncols();
+        assert_eq!(rayleigh.nrows(), width);
+        assert_eq!(rayleigh.ncols(), width);
         let mut max_difference = 0.0_f64;
-        for row in 0..fresh.nrows() {
-            for col in 0..fresh.ncols() {
-                max_difference =
-                    max_difference.max((fresh[(row, col)] - rayleigh[(row, col)]).abs());
+        for row in 0..width {
+            for col in 0..width {
+                let mut fresh = 0.0;
+                for k in 0..q.nrows() {
+                    fresh += q[(k, row)] * aq[(k, col)];
+                }
+                max_difference = max_difference.max((fresh - rayleigh[(row, col)]).abs());
             }
         }
         assert!(
@@ -1472,17 +1391,17 @@ mod tests {
     }
 
     #[test]
-    fn fixed_seed_and_sequential_gemm_are_deterministic() {
+    fn fixed_seed_orthogonalization_is_deterministic() {
         let n = 24;
         let q0 = vec![1.0 / (n as f64).sqrt(); n];
-        let q0_matrix = Mat::from_fn(n, 1, |row, _| q0[row]);
+        let q0_matrix = matrix(n, 1, |row, _| q0[row]);
         let build = || {
             let mut rng = StdRng::seed_from_u64(927);
-            let candidates = Mat::from_fn(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
+            let candidates = matrix(n, BLOCK_SIZE, |_, _| gaussian(&mut rng));
             orthogonalize_candidates(
                 &candidates,
                 &q0_matrix,
-                &Mat::zeros(n, 0),
+                &zeros(n, 0),
                 BLOCK_SIZE,
                 &mut rng,
                 &mut Diagnostics::default(),
@@ -1492,7 +1411,7 @@ mod tests {
         let first = build();
         let second = build();
         for col in 0..BLOCK_SIZE {
-            assert_eq!(first.col_as_slice(col), second.col_as_slice(col));
+            assert_eq!(first.col(col), second.col(col));
         }
     }
 }

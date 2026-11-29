@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -97,6 +98,36 @@ def test_native_probe_uses_runtime_contract_and_expected_command(
     assert calls[0]["timeout"] == 300
     assert calls[0]["check"] is False
     assert calls[0]["capture_output"] is True
+
+
+def test_graph_inputs_override_frozen_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = tmp_path / "runner"
+    runner.touch()
+    paths = [tmp_path / "first.npz", tmp_path / "second.npz"]
+    for path in paths:
+        np.savez(path, **_graph())
+    calls = _mock_native_child(monkeypatch, _runtime_response())
+    monkeypatch.setattr(
+        module,
+        "_run_scipy_worker",
+        lambda graph, dimensions: {"seconds": [1.0] * 5, "warmup_seconds": 0.5},
+    )
+    args = SimpleNamespace(
+        frozen_root=tmp_path, test_runner=runner, failures=tmp_path / "failures.json", graph=paths
+    )
+    report = module._run_harness(args)
+    assert report["configuration"]["inputs"] == [str(path) for path in paths]
+    assert [graph["source"] for graph in report["graphs"]] == [str(path) for path in paths]
+    assert len(calls) == 2
+    args.graph = None
+    report = module._run_harness(args)
+    assert report["configuration"]["inputs"] == [
+        str(tmp_path / f"rust-{kind}-{size}-42" / "spectral-graph.npz")
+        for kind in ("raw", "unique")
+        for size in (15000, 50000)
+    ]
 
 
 @pytest.mark.parametrize(

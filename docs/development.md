@@ -589,6 +589,10 @@ HDBSCAN predictor remains schema version 1.
   initialization. Smaller graphs raise an actionable numerical error; use random
   initialization. Upstream uses uniform `U(-10, 10)` initialization below the
   `n_components + 1` threshold and a dense eigensolver at equality.
+- The sparse spectral solver starts from a seeded Gaussian block, whereas
+  umap-learn starts ARPACK from an all-ones vector. Together with the different
+  convergence criteria, spectral initializations are not expected to match
+  umap-learn coordinate-for-coordinate.
 
 Python computation and `embedding_` remain float32. `fit_transform` and
 `transform` return the input's NumPy floating dtype; integer and list inputs
@@ -757,7 +761,9 @@ projected = model.transform(X_new)
 - **Spectral initialization of disconnected graphs:** with more than
   `2 × n_components` graph components, component centres follow umap-learn's
   centroid-affinity spectral layout, `exp(-squared distance)` over raw-feature
-  centroids. If any component's affinity to all others underflows to zero, cuscan
+  centroids. Unlike scikit-learn, cuscan includes centroid self-affinity and
+  applies neither the `D^{-1/2}` back-transform nor scikit-learn's eigenvector
+  sign rule. If any component's affinity to all others underflows to zero, cuscan
   raises `UmapError::Numerical` (Python `RuntimeError`) naming the component count
   and smallest squared centroid distance, instead of umap-learn's warning plus
   arbitrary placement; this intentional deviation follows the no-silent-recovery
@@ -772,11 +778,16 @@ projected = model.transform(X_new)
   the existing empty-graph error still applies to a two-row training graph.
 - **Quality:** previously recorded backend quality measurements do not establish
   CubeCL CPU acceptance; no new CPU quality claim is made here.
-- **Spectral solver:** small components use faer 0.24.4 dense self-adjoint EVD;
+- **Spectral solver:** small components use the crate's host dense symmetric
+  eigensolver (Householder tridiagonalization and implicit QL);
   larger components use locked-trivial block thick-restart Krylov iteration
-  with cached operator images and faer Rayleigh–Ritz EVD. The sparse iteration has a fixed numerical budget,
-  not a wall-clock guarantee. The failed single-start faer matrix-free path is
-  removed. Numerical regression harnesses use child-process timeouts and fail
+  with cached operator images and the same eigensolver for Rayleigh–Ritz.
+  The Ritz target is `1e-7`; on the expanded qualification probes with matching
+  block diagnostics, this reduced total restart cycles from 511 to 385 versus `1e-10`.
+  Recursive-initialization PCA anchors and Procrustes use the crate's Householder
+  QR and one-sided Jacobi SVD. The sparse iteration has a fixed numerical budget,
+  not a wall-clock guarantee. The failed single-start matrix-free path is removed.
+  Numerical regression harnesses use child-process timeouts and fail
   on timeout or fallback; there is no production watchdog. Reference-relative
   runtime and separately approved quality margins remain acceptance gates;
   passing numerical or older quality tests alone does not establish acceptance.
@@ -787,7 +798,7 @@ projected = model.transform(X_new)
   kernel; above 32 components every backend uses the atomic kernel. Fused and head-cache trade some within-epoch staleness for
   speed; the measured quality tradeoff and kernel semantics are documented in
   `crates/umap/src/kernels/standard_umap/layout.rs`. `profile_standard_stages`
-  accepts `--components N` and `--embedding-out PATH` for layout benchmarks.
+  accepts `--n-components N` and `--embedding-out PATH` for layout benchmarks.
 
 ### Profiling standard UMAP
 

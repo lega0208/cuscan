@@ -62,6 +62,9 @@ exclude = ["references"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "NPY", "RUF"]
 
+[tool.ty.environment]
+extra-paths = ["scripts"]
+
 [tool.ty.src]
 include = [
   "python",

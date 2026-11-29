@@ -1,7 +1,10 @@
 //! Backend-free host code for Standard UMAP: configuration, validation, errors, model state,
 //! host-side query sizing math, and spectral initialization.
 
+#[cfg(test)]
+mod allocation_probe;
 mod config;
+mod dense;
 pub mod init;
 mod init_rescale;
 pub mod modern_layout;

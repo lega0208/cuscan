@@ -1,11 +1,8 @@
+use crate::dense::{self, ColMat};
 use crate::{Init, Result, UMAPConfig, UmapError};
-use faer::dyn_stack::MemStack;
-use faer::linalg::evd::{self, ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
-use faer::{Mat, Par, Spec};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::collections::{BTreeMap, VecDeque};
-use std::mem::MaybeUninit;
+use std::collections::VecDeque;
 
 const RESIDUAL_TOLERANCE: f64 = 1.0e-6;
 const ORTHOGONALITY_TOLERANCE: f64 = 1.0e-8;
@@ -40,24 +37,6 @@ fn push_checked<T>(values: &mut Vec<T>, value: T, name: &'static str) -> Result<
     Ok(())
 }
 
-fn evd_scratch_bytes(req: faer::dyn_stack::StackReq, name: &'static str) -> Result<usize> {
-    if req.align_bytes() == 0 {
-        return Err(UmapError::Overflow(name));
-    }
-    let bytes = req
-        .size_bytes()
-        .checked_add(req.align_bytes())
-        .ok_or(UmapError::Overflow(name))?;
-    check_host_array(bytes, 1, 1, name)?;
-    Ok(bytes)
-}
-
-// faer 0.24.4 RawMatUnit aligns f64 matrix columns to 64 bytes.
-fn check_faer_matrix(rows: usize, columns: usize, name: &'static str) -> Result<()> {
-    let padded = rows.checked_add(7).ok_or(UmapError::Overflow(name))? / 8 * 8;
-    check_host_array(padded, columns, size_of::<f64>(), name)
-}
-
 /// Bounds the always-possible dense and block spectral solver matrices.
 /// Graph-dependent component and sparse-graph allocations are checked at their sources.
 pub fn spectral_solver_buffers(
@@ -76,51 +55,26 @@ pub fn spectral_solver_buffers(
     );
     let dense_n = n.min(width);
     let matrix = |rows: usize, columns: usize| -> Result<usize> {
-        check_faer_matrix(rows, columns, "spectral matrix")?;
-        let padded = rows
-            .checked_add(7)
-            .ok_or(UmapError::Overflow("spectral matrix rows"))?
-            / 8
-            * 8;
-        padded
-            .checked_mul(columns)
+        check_host_array(rows, columns, size_of::<f64>(), "spectral matrix")?;
+        rows.checked_mul(columns)
             .and_then(|v| v.checked_mul(size_of::<f64>()))
             .ok_or(UmapError::Overflow("spectral matrix bytes"))
     };
-    let dense_bytes = matrix(dense_n, dense_n)?;
-    if dense_bytes > isize::MAX as usize {
-        return Err(UmapError::Capacity(
-            "dense spectral matrix exceeds host limit".into(),
-        ));
-    }
-    let scratch = if dense_n == 0 {
-        0
-    } else {
-        let req = self_adjoint_evd_scratch::<f64>(
-            dense_n,
-            ComputeEigenvectors::Yes,
-            Par::Seq,
-            Spec::<evd::SelfAdjointEvdParams, f64>::default(),
-        );
-        evd_scratch_bytes(req, "dense EVD scratch")?
-    };
+    let dense_bytes = dense_n
+        .checked_mul(dense_n)
+        .and_then(|count| count.checked_mul(size_of::<f64>()))
+        .ok_or(UmapError::Overflow("spectral dense matrix bytes"))?;
+    check_host_array(dense_n, dense_n, size_of::<f64>(), "spectral dense matrix")?;
+    let scratch = dense::sym_eig_bytes(dense_n)?;
+    let dense_basis_scratch = dense_n
+        .checked_mul(size_of::<f64>())
+        .ok_or(UmapError::Overflow("spectral dense basis scratch"))?;
     let projected = if n > width {
         width.min(n.saturating_sub(3))
     } else {
         0
     };
-    let projected_scratch = if projected == 0 {
-        0
-    } else {
-        check_faer_matrix(projected, projected, "projected spectral EVD")?;
-        let req = self_adjoint_evd_scratch::<f64>(
-            projected,
-            ComputeEigenvectors::Yes,
-            faer::get_global_parallelism(),
-            Spec::<evd::SelfAdjointEvdParams, f64>::default(),
-        );
-        evd_scratch_bytes(req, "projected EVD scratch")?
-    };
+    let projected_scratch = dense::sym_eig_bytes(projected)?;
     check_host_array(scratch, 1, 1, "dense EVD scratch")?;
     check_host_array(projected_scratch, 1, 1, "projected EVD scratch")?;
     let bytes = |count: usize, element: usize| -> Result<usize> {
@@ -132,10 +86,6 @@ pub fn spectral_solver_buffers(
     let graph_edges = edge_capacity
         .checked_mul(2)
         .ok_or(UmapError::Overflow("spectral graph edges"))?;
-    let graph_row_capacity = graph_edges
-        .checked_next_power_of_two()
-        .ok_or(UmapError::Overflow("spectral row capacity"))?
-        .max(4);
     let component_capacity = n
         .checked_next_power_of_two()
         .ok_or(UmapError::Overflow("spectral component capacity"))?
@@ -150,17 +100,14 @@ pub fn spectral_solver_buffers(
     let centroid_edges = n
         .checked_mul(n)
         .ok_or(UmapError::Overflow("centroid graph edges"))?;
-    // Pinned Rust BTreeMap node.rs has 11 keys/values and up to 12 child pointers.
-    // Count every entry as a separate maximum-sized internal node, for both maps.
-    let tree_node =
-        64 + 11 * (size_of::<(usize, usize)>() + size_of::<f64>()) + 12 * size_of::<usize>();
     let mut buffers = Vec::new();
     buffers
         .try_reserve_exact(32)
         .map_err(|error| UmapError::Memory(format!("spectral plan: {error}")))?;
     for (name, bytes, count) in [
-        ("spectral dense matrices", dense_bytes, 3),
+        ("spectral dense matrices", dense_bytes, 1),
         ("spectral dense EVD scratch", scratch, 1),
+        ("spectral dense basis scratch", dense_basis_scratch, 2),
         (
             "spectral block bases and Ritz vectors",
             if n > width { matrix(n, width)? } else { 0 },
@@ -184,33 +131,31 @@ pub fn spectral_solver_buffers(
             if n > width { matrix(width, width)? } else { 0 },
             if n > width { 8 } else { 0 },
         ),
-        (
-            "spectral projected EVD eigenvalue column",
-            if projected != 0 {
-                matrix(projected, 1)?
-            } else {
-                0
-            },
-            1,
-        ),
         ("spectral projected EVD scratch", projected_scratch, 1),
         (
-            "spectral graph tree nodes",
-            tree_node,
-            edge_capacity
-                .checked_mul(2)
-                .ok_or(UmapError::Overflow("spectral graph tree nodes"))?,
+            "spectral graph build order",
+            bytes(edge_capacity, size_of::<usize>())?,
+            1,
         ),
         (
-            "spectral graph row metadata",
-            bytes(n, size_of::<Vec<(usize, f64)>>())?,
+            "spectral graph build columns",
+            bytes(edge_capacity, size_of::<usize>())?,
             2,
         ),
         (
-            "spectral graph row storage",
-            bytes(graph_row_capacity, size_of::<(usize, f64)>())?,
-            n.checked_mul(2)
-                .ok_or(UmapError::Overflow("spectral graph rows"))?,
+            "spectral graph build weights",
+            bytes(edge_capacity, size_of::<f64>())?,
+            2,
+        ),
+        (
+            "spectral graph build offsets",
+            bytes(offsets, size_of::<usize>())?,
+            3,
+        ),
+        (
+            "spectral graph raw weights",
+            bytes(graph_edges, size_of::<f64>())?,
+            2,
         ),
         ("spectral graph degrees", bytes(n, size_of::<f64>())?, 3),
         (
@@ -406,7 +351,7 @@ fn validate_edges(n: usize, heads: &[usize], tails: &[usize], weights: &[f32]) -
 
 #[derive(Debug)]
 struct SparseGraph {
-    rows: Vec<Vec<(usize, f64)>>,
+    weights: Vec<f64>,
     degrees: Vec<f64>,
     normalized: NormalizedCsr,
 }
@@ -419,24 +364,21 @@ struct NormalizedCsr {
 }
 
 impl NormalizedCsr {
-    fn from_rows(rows: &[Vec<(usize, f64)>], degrees: &[f64]) -> Result<Self> {
-        let offsets = rows
-            .len()
-            .checked_add(1)
-            .ok_or(UmapError::Overflow("spectral CSR offsets"))?;
-        let edges = rows.iter().try_fold(0usize, |sum, row| {
-            sum.checked_add(row.len())
-                .ok_or(UmapError::Overflow("spectral CSR edges"))
-        })?;
-        let mut row_offsets = reserved_vec(offsets, "spectral CSR offsets")?;
-        let mut columns = reserved_vec(edges, "spectral CSR columns")?;
-        let mut values = reserved_vec(edges, "spectral CSR values")?;
-        row_offsets.push(0);
-        for (i, row) in rows.iter().enumerate() {
-            if !degrees[i].is_finite() || (degrees[i] <= 0.0 && !row.is_empty()) {
+    fn from_csr(
+        row_offsets: Vec<usize>,
+        columns: Vec<usize>,
+        weights: &[f64],
+        degrees: &[f64],
+    ) -> Result<Self> {
+        let mut values = reserved_vec(columns.len(), "spectral CSR values")?;
+        for i in 0..degrees.len() {
+            let range = row_offsets[i]..row_offsets[i + 1];
+            if !degrees[i].is_finite() || (degrees[i] <= 0.0 && !range.is_empty()) {
                 return Err(numerical("spectral graph has a zero or non-finite degree"));
             }
-            for &(j, weight) in row {
+            for edge in range {
+                let j = columns[edge];
+                let weight = weights[edge];
                 let normalized = weight / (degrees[i].sqrt() * degrees[j].sqrt());
                 if !weight.is_finite()
                     || weight <= 0.0
@@ -447,10 +389,8 @@ impl NormalizedCsr {
                         "spectral graph has an invalid normalized edge weight",
                     ));
                 }
-                columns.push(j);
                 values.push(normalized);
             }
-            row_offsets.push(columns.len());
         }
         Ok(Self {
             row_offsets,
@@ -471,24 +411,16 @@ impl NormalizedCsr {
 }
 
 impl SparseGraph {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "spectral_graph_build", skip_all, fields(n))
+    )]
     fn from_edges(n: usize, heads: &[usize], tails: &[usize], weights: &[f32]) -> Result<Self> {
         if heads.len() != tails.len() || heads.len() != weights.len() {
             return Err(UmapError::InvalidInput(
                 "spectral graph COO arrays have different lengths".into(),
             ));
         }
-        let edge_bound = heads
-            .len()
-            .checked_mul(2)
-            .ok_or(UmapError::Overflow("spectral graph edges"))?;
-        check_host_array(n, 1, size_of::<Vec<(usize, f64)>>(), "spectral graph rows")?;
-        check_host_array(
-            edge_bound,
-            1,
-            size_of::<(usize, f64)>(),
-            "spectral graph row",
-        )?;
-        let mut directed = BTreeMap::<(usize, usize), f64>::new();
         for (edge, ((&head, &tail), &weight)) in heads.iter().zip(tails).zip(weights).enumerate() {
             if head >= n || tail >= n || head == tail {
                 return Err(UmapError::InvalidInput(format!(
@@ -500,46 +432,160 @@ impl SparseGraph {
                     "spectral graph edge {edge} has invalid weight {weight}"
                 )));
             }
-            *directed.entry((head, tail)).or_default() += f64::from(weight);
         }
+        let e = heads.len();
+        let offsets_len = n
+            .checked_add(1)
+            .ok_or(UmapError::Overflow("spectral graph offsets"))?;
+        let edge_bound = e
+            .checked_mul(2)
+            .ok_or(UmapError::Overflow("spectral graph edges"))?;
+        let mut counts = reserved_vec(offsets_len, "spectral graph build offsets")?;
+        counts.resize(offsets_len, 0usize);
+        for &tail in tails {
+            counts[tail + 1] += 1;
+        }
+        for i in 0..n {
+            counts[i + 1] += counts[i];
+        }
+        let mut order = reserved_vec(e, "spectral graph build order")?;
+        order.resize(e, 0usize);
+        for (edge, &tail) in tails.iter().enumerate() {
+            order[counts[tail]] = edge;
+            counts[tail] += 1;
+        }
+        let mut dir_offsets = reserved_vec(offsets_len, "spectral graph build offsets")?;
+        dir_offsets.resize(offsets_len, 0usize);
+        for &head in heads {
+            dir_offsets[head + 1] += 1;
+        }
+        for i in 0..n {
+            dir_offsets[i + 1] += dir_offsets[i];
+        }
+        counts[..n].copy_from_slice(&dir_offsets[..n]);
+        let mut dir_cols = reserved_vec(e, "spectral graph build columns")?;
+        dir_cols.resize(e, 0usize);
+        let mut dir_w = reserved_vec(e, "spectral graph build weights")?;
+        dir_w.resize(e, 0.0f64);
+        for edge in order {
+            let pos = counts[heads[edge]];
+            counts[heads[edge]] += 1;
+            dir_cols[pos] = tails[edge];
+            dir_w[pos] = f64::from(weights[edge]);
+        }
+        let mut end = 0;
+        let mut old_start = 0;
+        for row in 0..n {
+            let old_end = dir_offsets[row + 1];
+            dir_offsets[row] = end;
+            let mut pos = old_start;
+            while pos < old_end {
+                let col = dir_cols[pos];
+                let mut weight = dir_w[pos];
+                pos += 1;
+                while pos < old_end && dir_cols[pos] == col {
+                    weight += dir_w[pos];
+                    pos += 1;
+                }
+                dir_cols[end] = col;
+                dir_w[end] = weight;
+                end += 1;
+            }
+            old_start = old_end;
+        }
+        dir_offsets[n] = end;
+        let mut in_offsets = reserved_vec(offsets_len, "spectral graph build offsets")?;
+        in_offsets.resize(offsets_len, 0usize);
+        for &col in &dir_cols[..end] {
+            in_offsets[col + 1] += 1;
+        }
+        for i in 0..n {
+            in_offsets[i + 1] += in_offsets[i];
+        }
+        counts[..n].copy_from_slice(&in_offsets[..n]);
+        let mut in_cols = reserved_vec(end, "spectral graph build columns")?;
+        in_cols.resize(end, 0usize);
+        let mut in_w = reserved_vec(end, "spectral graph build weights")?;
+        in_w.resize(end, 0.0f64);
+        for row in 0..n {
+            for pos in dir_offsets[row]..dir_offsets[row + 1] {
+                let col = dir_cols[pos];
+                let dest = counts[col];
+                counts[col] += 1;
+                in_cols[dest] = row;
+                in_w[dest] = dir_w[pos];
+            }
+        }
+        let mut row_offsets = reserved_vec(offsets_len, "spectral CSR offsets")?;
+        let mut columns = reserved_vec(edge_bound, "spectral CSR columns")?;
+        let mut raw = reserved_vec(edge_bound, "spectral graph raw weights")?;
+        row_offsets.push(0);
+        for row in 0..n {
+            let (mut a, a_end) = (dir_offsets[row], dir_offsets[row + 1]);
+            let (mut b, b_end) = (in_offsets[row], in_offsets[row + 1]);
+            while a < a_end || b < b_end {
+                let out_col = if a < a_end { dir_cols[a] } else { usize::MAX };
+                let in_col = if b < b_end { in_cols[b] } else { usize::MAX };
+                let col = out_col.min(in_col);
+                let mut weight = 0.0f64;
+                if out_col == col {
+                    weight = dir_w[a];
+                    a += 1;
+                }
+                if in_col == col {
+                    weight = weight.max(in_w[b]);
+                    b += 1;
+                }
+                columns.push(col);
+                raw.push(weight);
+            }
+            row_offsets.push(columns.len());
+        }
+        drop((
+            counts,
+            dir_offsets,
+            dir_cols,
+            dir_w,
+            in_offsets,
+            in_cols,
+            in_w,
+        ));
+        Self::from_csr(
+            row_offsets,
+            columns,
+            raw,
+            "spectral graph degree overflowed",
+        )
+    }
 
-        let mut undirected = BTreeMap::<(usize, usize), f64>::new();
-        for (&(head, tail), &weight) in &directed {
-            let pair = (head.min(tail), head.max(tail));
-            let reverse = directed.get(&(tail, head)).copied().unwrap_or(0.0);
-            let symmetric_weight = weight.max(reverse);
-            undirected
-                .entry(pair)
-                .and_modify(|current| *current = current.max(symmetric_weight))
-                .or_insert(symmetric_weight);
+    fn from_csr(
+        row_offsets: Vec<usize>,
+        columns: Vec<usize>,
+        weights: Vec<f64>,
+        overflow: &'static str,
+    ) -> Result<Self> {
+        let mut degrees = reserved_vec(row_offsets.len() - 1, "spectral graph degrees")?;
+        for row in 0..row_offsets.len() - 1 {
+            degrees.push(
+                weights[row_offsets[row]..row_offsets[row + 1]]
+                    .iter()
+                    .copied()
+                    .sum::<f64>(),
+            );
         }
-        let mut rows = reserved_vec(n, "spectral graph rows")?;
-        rows.resize_with(n, Vec::new);
-        for ((left, right), weight) in undirected {
-            push_checked(&mut rows[left], (right, weight), "spectral graph row")?;
-            push_checked(&mut rows[right], (left, weight), "spectral graph row")?;
-        }
-        for row in &mut rows {
-            row.sort_unstable_by_key(|&(neighbor, _)| neighbor);
-        }
-        let mut degrees = reserved_vec(rows.len(), "spectral graph degrees")?;
-        degrees.extend(
-            rows.iter()
-                .map(|row| row.iter().map(|&(_, weight)| weight).sum::<f64>()),
-        );
         if degrees.iter().any(|degree| !degree.is_finite()) {
-            return Err(numerical("spectral graph degree overflowed"));
+            return Err(numerical(overflow));
         }
-        let normalized = NormalizedCsr::from_rows(&rows, &degrees)?;
+        let normalized = NormalizedCsr::from_csr(row_offsets, columns, &weights, &degrees)?;
         Ok(Self {
-            rows,
+            weights,
             degrees,
             normalized,
         })
     }
 
     fn n(&self) -> usize {
-        self.rows.len()
+        self.degrees.len()
     }
 
     fn shifted_apply(&self, x: &[f64], out: &mut [f64]) {
@@ -563,7 +609,9 @@ impl SparseGraph {
             let mut component = Vec::new();
             while let Some(vertex) = queue.pop_front() {
                 push_checked(&mut component, vertex, "spectral component vertices")?;
-                for &(neighbor, _) in &self.rows[vertex] {
+                for &neighbor in &self.normalized.columns
+                    [self.normalized.row_offsets[vertex]..self.normalized.row_offsets[vertex + 1]]
+                {
                     if !seen[neighbor] {
                         seen[neighbor] = true;
                         queue.try_reserve(1).map_err(|error| {
@@ -585,31 +633,37 @@ impl SparseGraph {
         for (index, &vertex) in vertices.iter().enumerate() {
             local[vertex] = index;
         }
-        let mut rows = reserved_vec(vertices.len(), "induced graph rows")?;
-        rows.resize_with(vertices.len(), Vec::new);
-        for (index, &vertex) in vertices.iter().enumerate() {
-            for &(neighbor, weight) in &self.rows[vertex] {
-                let mapped = local[neighbor];
-                if mapped != usize::MAX {
-                    push_checked(&mut rows[index], (mapped, weight), "induced graph row")?;
+        debug_assert!(vertices.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut count = 0usize;
+        for &vertex in vertices {
+            for &neighbor in &self.normalized.columns
+                [self.normalized.row_offsets[vertex]..self.normalized.row_offsets[vertex + 1]]
+            {
+                if local[neighbor] != usize::MAX {
+                    count += 1;
                 }
             }
-            rows[index].sort_unstable_by_key(|&(neighbor, _)| neighbor);
         }
-        let mut degrees = reserved_vec(rows.len(), "induced graph degrees")?;
-        degrees.extend(
-            rows.iter()
-                .map(|row| row.iter().map(|&(_, weight)| weight).sum::<f64>()),
-        );
-        if degrees.iter().any(|degree| !degree.is_finite()) {
-            return Err(numerical("induced graph degree overflowed"));
+        let offsets_len = vertices
+            .len()
+            .checked_add(1)
+            .ok_or(UmapError::Overflow("induced graph offsets"))?;
+        let mut offsets = reserved_vec(offsets_len, "induced graph offsets")?;
+        let mut columns = reserved_vec(count, "induced graph columns")?;
+        let mut weights = reserved_vec(count, "induced graph weights")?;
+        offsets.push(0);
+        for &vertex in vertices {
+            for edge in self.normalized.row_offsets[vertex]..self.normalized.row_offsets[vertex + 1]
+            {
+                let mapped = local[self.normalized.columns[edge]];
+                if mapped != usize::MAX {
+                    columns.push(mapped);
+                    weights.push(self.weights[edge]);
+                }
+            }
+            offsets.push(columns.len());
         }
-        let normalized = NormalizedCsr::from_rows(&rows, &degrees)?;
-        Ok(Self {
-            rows,
-            degrees,
-            normalized,
-        })
+        Self::from_csr(offsets, columns, weights, "induced graph degree overflowed")
     }
 }
 
@@ -952,6 +1006,41 @@ fn top_nontrivial_modes(
     solve_spectral(base, dimensions, rng).map(|solution| solution.modes)
 }
 
+fn dense_modes(base: BaseOperator<'_>, n: usize) -> Result<(Vec<f64>, ColMat)> {
+    let mut operator = ColMat::try_zeros(n, n, "dense spectral matrix")?;
+    let mut basis = reserved_vec(n, "dense spectral basis scratch")?;
+    basis.resize(n, 0.0);
+    let mut applied = reserved_vec(n, "dense spectral basis scratch")?;
+    applied.resize(n, 0.0);
+    for col in 0..n {
+        basis.fill(0.0);
+        basis[col] = 1.0;
+        base.shifted_apply(&basis, &mut applied);
+        for row in 0..n {
+            operator[(row, col)] = applied[row];
+        }
+    }
+    let mut eig = dense::sym_eig(operator.as_ref()).map_err(|error| match error {
+        UmapError::Numerical(message) => {
+            UmapError::Numerical(format!("dense symmetric eigensolver failed: {message}"))
+        }
+        error => error,
+    })?;
+    // Centroid scaling requires a nonzero signed maximum. Orient only modes
+    // whose support is entirely nonpositive; ordinary modes need no sign rule.
+    if matches!(base, BaseOperator::Centroids(_)) {
+        for col in 0..n {
+            let vector = eig.vectors.col_mut(col);
+            if vector.iter().all(|&value| value <= 0.0) {
+                for value in vector {
+                    *value = -*value;
+                }
+            }
+        }
+    }
+    Ok((eig.values, eig.vectors))
+}
+
 struct SpectralSolution {
     modes: Vec<Vec<f64>>,
     #[cfg(all(test, feature = "tracing"))]
@@ -1006,58 +1095,22 @@ fn solve_spectral(
     let cutoff = 64_usize.max(k * 2).max(m);
     let dense = n <= cutoff;
     let max_dim = m;
-    let solve_count = if dense { n } else { k };
-    check_faer_matrix(n, solve_count, "spectral eigenvectors")?;
     if dense {
-        check_faer_matrix(n, n, "dense spectral matrix")?;
-        let req = self_adjoint_evd_scratch::<f64>(
-            n,
-            ComputeEigenvectors::Yes,
-            Par::Seq,
-            Spec::<evd::SelfAdjointEvdParams, f64>::default(),
-        );
-        evd_scratch_bytes(req, "dense EVD scratch")?;
+        check_host_array(n, n, size_of::<f64>(), "dense spectral matrix")?;
     } else {
+        check_host_array(n, k, size_of::<f64>(), "spectral eigenvectors")?;
         block_spectral::check_buffer_extents(n, max_dim)?;
     }
-    let mut values = reserved_vec(solve_count, "spectral eigenvalues")?;
-    values.resize(solve_count, 0.0);
-    let mut vectors = Mat::zeros(n, values.len());
-    let par = Par::Seq;
     #[cfg(all(test, feature = "tracing"))]
     let mut diagnostics = None;
-    let n_converged = if dense {
-        let mut matrix = Mat::zeros(n, n);
-        for col in 0..n {
-            let mut basis = vec![0.0; n];
-            basis[col] = 1.0;
-            let mut applied = vec![0.0; n];
-            base.shifted_apply(&basis, &mut applied);
-            for row in 0..n {
-                matrix[(row, col)] = applied[row];
-            }
-        }
-        let params = Spec::<evd::SelfAdjointEvdParams, f64>::default();
-        let req = self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, params);
-        let size = evd_scratch_bytes(req, "dense EVD scratch")?;
-        let mut scratch = reserved_vec(size, "dense EVD scratch")?;
-        scratch.resize(size, MaybeUninit::<u8>::uninit());
-        let mut eigenvalue_matrix = Mat::zeros(n, n);
-        self_adjoint_evd(
-            matrix.as_ref(),
-            eigenvalue_matrix.as_mut().diagonal_mut(),
-            Some(vectors.as_mut()),
-            par,
-            MemStack::new(&mut scratch),
-            params,
-        )
-        .map_err(|error| {
-            UmapError::Numerical(format!("dense self-adjoint EVD failed: {error:?}"))
-        })?;
-        for i in 0..n {
-            values[i] = eigenvalue_matrix[(i, i)];
-        }
-        n
+    let (mut pairs, n_converged) = if dense {
+        let (values, vectors) = dense_modes(base, n)?;
+        let pairs = values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| (value, vectors.col(index).to_vec()))
+            .collect::<Vec<_>>();
+        (pairs, n)
     } else {
         if max_dim >= n {
             return Err(numerical(
@@ -1070,21 +1123,9 @@ fn solve_spectral(
         {
             diagnostics = Some(solution.diagnostics);
         }
-        for (col, (value, vector)) in solution.pairs.into_iter().enumerate() {
-            values[col] = value;
-            vectors.col_as_slice_mut(col).copy_from_slice(&vector);
-        }
-        k
+        (solution.pairs, k)
     };
-    let count = n_converged.min(values.len());
-    let mut pairs = (0..count)
-        .map(|i| {
-            (
-                values[i],
-                (0..n).map(|j| vectors[(j, i)]).collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
+    pairs.truncate(n_converged);
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
     validate_raw_eigenpairs(base, &pairs)?;
     #[cfg(all(test, feature = "tracing"))]
@@ -1560,21 +1601,216 @@ fn numerical(message: impl Into<String>) -> UmapError {
 #[cfg(test)]
 mod solver_tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    struct OldGraph {
+        rows: Vec<Vec<(usize, f64)>>,
+        degrees: Vec<f64>,
+        normalized: NormalizedCsr,
+    }
+
+    fn old_from_rows(rows: Vec<Vec<(usize, f64)>>) -> OldGraph {
+        let degrees: Vec<f64> = rows
+            .iter()
+            .map(|row| row.iter().map(|&(_, weight)| weight).sum())
+            .collect();
+        let mut row_offsets = vec![0];
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            assert!(degrees[i].is_finite() && (degrees[i] > 0.0 || row.is_empty()));
+            for &(j, weight) in row {
+                let normalized = weight / (degrees[i].sqrt() * degrees[j].sqrt());
+                assert!(
+                    weight.is_finite()
+                        && weight > 0.0
+                        && normalized.is_finite()
+                        && normalized > 0.0
+                );
+                columns.push(j);
+                values.push(normalized);
+            }
+            row_offsets.push(columns.len());
+        }
+        OldGraph {
+            rows,
+            degrees,
+            normalized: NormalizedCsr {
+                row_offsets,
+                columns,
+                values,
+            },
+        }
+    }
+
+    fn old_from_edges(n: usize, heads: &[usize], tails: &[usize], weights: &[f32]) -> OldGraph {
+        let mut directed = BTreeMap::<(usize, usize), f64>::new();
+        for ((&head, &tail), &weight) in heads.iter().zip(tails).zip(weights) {
+            *directed.entry((head, tail)).or_default() += f64::from(weight);
+        }
+        let mut undirected = BTreeMap::<(usize, usize), f64>::new();
+        for (&(head, tail), &weight) in &directed {
+            let pair = (head.min(tail), head.max(tail));
+            let reverse = directed.get(&(tail, head)).copied().unwrap_or(0.0);
+            let symmetric_weight = weight.max(reverse);
+            undirected
+                .entry(pair)
+                .and_modify(|current| *current = current.max(symmetric_weight))
+                .or_insert(symmetric_weight);
+        }
+        let mut rows = vec![Vec::new(); n];
+        for ((left, right), weight) in undirected {
+            rows[left].push((right, weight));
+            rows[right].push((left, weight));
+        }
+        for row in &mut rows {
+            row.sort_unstable_by_key(|&(neighbor, _)| neighbor);
+        }
+        old_from_rows(rows)
+    }
+
+    fn assert_graph_bits(actual: &SparseGraph, expected: &OldGraph) {
+        assert_eq!(
+            actual.normalized.row_offsets,
+            expected.normalized.row_offsets
+        );
+        assert_eq!(actual.normalized.columns, expected.normalized.columns);
+        for (a, b) in actual.degrees.iter().zip(&expected.degrees) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in actual
+            .weights
+            .iter()
+            .zip(expected.rows.iter().flatten().map(|&(_, w)| w))
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in actual
+            .normalized
+            .values
+            .iter()
+            .zip(&expected.normalized.values)
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn csr_build_matches_btreemap_oracle_bitwise() {
+        let mut rng = StdRng::seed_from_u64(0x435352);
+        for _ in 0..300 {
+            let n = rng.random_range(2..=300);
+            let mut heads = vec![0, 0, 0];
+            let mut tails = vec![1, 1, 1];
+            let tiny = 2.0_f32.powi(-53);
+            let mut weights = vec![1.0, tiny, tiny];
+            if n >= 4 {
+                heads.extend([2, 2, 2]);
+                tails.extend([3, 3, 3]);
+                weights.extend([tiny, tiny, 1.0]);
+            }
+            for _ in 0..rng.random_range(0..n * 4) {
+                let active = if n > 4 { n - 1 } else { n };
+                let head = rng.random_range(0..active);
+                let mut tail = rng.random_range(0..active - 1);
+                if tail >= head {
+                    tail += 1;
+                }
+                let weight = rng.random_range(1..1000) as f32 / 1000.0;
+                heads.push(head);
+                tails.push(tail);
+                weights.push(weight);
+                if rng.random::<bool>() {
+                    heads.push(head);
+                    tails.push(tail);
+                    weights.push(weight);
+                }
+                if rng.random::<bool>() {
+                    heads.push(tail);
+                    tails.push(head);
+                    weights.push(weight * 0.5);
+                }
+            }
+            let actual = SparseGraph::from_edges(n, &heads, &tails, &weights).unwrap();
+            let expected = old_from_edges(n, &heads, &tails, &weights);
+            assert_graph_bits(&actual, &expected);
+            for component in actual.components().unwrap() {
+                let mut local = vec![usize::MAX; n];
+                for (index, &vertex) in component.iter().enumerate() {
+                    local[vertex] = index;
+                }
+                let rows = component
+                    .iter()
+                    .map(|&vertex| {
+                        expected.rows[vertex]
+                            .iter()
+                            .filter_map(|&(neighbor, weight)| {
+                                (local[neighbor] != usize::MAX).then_some((local[neighbor], weight))
+                            })
+                            .collect()
+                    })
+                    .collect();
+                assert_graph_bits(&actual.induced(&component).unwrap(), &old_from_rows(rows));
+            }
+        }
+    }
+
+    #[test]
+    fn csr_build_uses_no_unplanned_allocation() {
+        let n = 257;
+        let heads: Vec<_> = (0..n * 3).map(|edge| edge % n).collect();
+        let tails: Vec<_> = heads.iter().map(|&row| (row + 1) % n).collect();
+        let weights = vec![0.5; heads.len()];
+        let allowed: usize = spectral_solver_buffers(n, 2, 1, heads.len())
+            .unwrap()
+            .into_iter()
+            .filter(|buffer| buffer.name.starts_with("spectral graph "))
+            .map(|buffer| match buffer.lifetime {
+                crate::modern_layout::BufferLifetime::RepeatedBuild(count) => count * buffer.bytes,
+                other => panic!("unexpected graph buffer lifetime: {other:?}"),
+            })
+            .sum();
+        let (graph, peak) = crate::allocation_probe::measure(|| {
+            SparseGraph::from_edges(n, &heads, &tails, &weights).unwrap()
+        });
+        assert_eq!(graph.weights.len(), 2 * n);
+        assert!(
+            (graph.weights.len() * size_of::<f64>()..=allowed).contains(&peak),
+            "peak {peak}, planned {allowed}"
+        );
+    }
+
+    #[test]
+    fn csr_builder_preserves_first_validation_error() {
+        assert_eq!(
+            SparseGraph::from_edges(2, &[0], &[], &[1.0]).unwrap_err(),
+            UmapError::InvalidInput("spectral graph COO arrays have different lengths".into())
+        );
+        assert_eq!(
+            SparseGraph::from_edges(2, &[0, 2], &[0, 1], &[f32::NAN, 1.0]).unwrap_err(),
+            UmapError::InvalidInput(
+                "spectral graph edge 0 has invalid endpoints (0, 0) for 2 rows".into()
+            )
+        );
+        assert_eq!(
+            SparseGraph::from_edges(2, &[0, 2], &[1, 1], &[0.0, 1.0]).unwrap_err(),
+            UmapError::InvalidInput("spectral graph edge 0 has invalid weight 0".into())
+        );
+    }
 
     #[test]
     fn spectral_buffer_plan_covers_projected_workspace_and_graph_shapes() {
         let plan = spectral_solver_buffers(128, 2, 13, 600).unwrap();
+        let dense_scratch = plan
+            .iter()
+            .find(|entry| entry.name == "spectral dense EVD scratch")
+            .unwrap();
+        assert!(dense_scratch.bytes >= dense::sym_eig_bytes(64).unwrap());
         let scratch = plan
             .iter()
             .find(|entry| entry.name == "spectral projected EVD scratch")
             .unwrap();
-        let req = self_adjoint_evd_scratch::<f64>(
-            64,
-            ComputeEigenvectors::Yes,
-            faer::get_global_parallelism(),
-            Spec::<evd::SelfAdjointEvdParams, f64>::default(),
-        );
-        assert!(scratch.bytes >= req.size_bytes());
+        assert_eq!(scratch.bytes, dense::sym_eig_bytes(64).unwrap());
         let csr = plan
             .iter()
             .find(|entry| entry.name == "spectral graph CSR columns")
@@ -1586,18 +1822,132 @@ mod solver_tests {
     }
 
     #[test]
-    fn checked_host_reservation_rejects_overflow() {
-        assert!(reserved_vec::<u64>(usize::MAX, "test reservation").is_err());
-        assert_eq!(reserved_vec::<u64>(8, "test reservation").unwrap().len(), 0);
-        assert!(evd_scratch_bytes(faer::dyn_stack::StackReq::OVERFLOW, "test scratch").is_err());
+    fn dense_modes_stays_within_plan() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for n in [65, 140] {
+            let heads = (0..n - 1).collect::<Vec<_>>();
+            let tails = (1..n).collect::<Vec<_>>();
+            let weights = vec![1.0; n - 1];
+            let graph = SparseGraph::from_edges(n, &heads, &tails, &weights).unwrap();
+            let plan = spectral_solver_buffers(n, n / 2, 0, n - 1).unwrap();
+            let planned_bytes = [
+                ("spectral dense matrices", 1),
+                ("spectral dense EVD scratch", 1),
+                ("spectral dense basis scratch", 2),
+            ]
+            .into_iter()
+            .map(|(name, count)| {
+                plan.iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap()
+                    .bytes
+                    .checked_mul(count)
+                    .unwrap()
+            })
+            .sum::<usize>();
+            let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
+                dense_modes(BaseOperator::Sparse(&graph), n)
+            });
+            result.unwrap();
+            assert!(
+                peak <= planned_bytes,
+                "n={n}: peak {peak} > plan {planned_bytes}"
+            );
+        }
     }
 
     #[test]
-    fn faer_f64_storage_rounds_rows_to_eight() {
-        for rows in [1, 7, 8, 9, 63, 64, 65] {
-            let matrix = Mat::<f64>::zeros(rows, 2);
-            assert_eq!(matrix.col_stride() as usize, rows.div_ceil(8) * 8);
+    fn block_solver_stays_within_plan() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (n, dimensions) in [(20_000, 2), (150, 70)] {
+            let mut rng = StdRng::seed_from_u64(42);
+            let mut heads = Vec::new();
+            let mut tails = Vec::new();
+            let mut weights = Vec::new();
+            for i in 0..n {
+                let end = if n == 150 { n } else { (i + 2).min(n) };
+                for j in i + 1..end {
+                    if j == i + 1 || rng.random::<f64>() < 0.1 {
+                        heads.push(i);
+                        tails.push(j);
+                        weights.push(rng.random_range(0.1_f32..1.0));
+                    }
+                }
+                if n == 20_000 {
+                    for _ in 0..8 {
+                        let j = (i + rng.random_range(1..n)) % n;
+                        heads.push(i);
+                        tails.push(j);
+                        weights.push(rng.random_range(0.1_f32..1.0));
+                    }
+                }
+            }
+            let graph = SparseGraph::from_edges(n, &heads, &tails, &weights).unwrap();
+            assert_block_solver_peak(&pool, &graph, dimensions, heads.len());
         }
+    }
+
+    #[test]
+    #[ignore = "requires the frozen sparse150-d70 fixture exported as COO JSON"]
+    fn frozen_sparse150_block_solver_peak() {
+        let path = std::env::var_os("CUSCAN_BLOCK_PEAK_FIXTURE").unwrap();
+        let (heads, tails, weights): (Vec<usize>, Vec<usize>, Vec<f32>) =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let graph = SparseGraph::from_edges(150, &heads, &tails, &weights).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert_block_solver_peak(&pool, &graph, 70, heads.len());
+    }
+
+    fn assert_block_solver_peak(
+        pool: &rayon::ThreadPool,
+        graph: &SparseGraph,
+        dimensions: usize,
+        edges: usize,
+    ) {
+        let n = graph.n();
+        let width = 64.max(2 * (dimensions + 1));
+        let plan = spectral_solver_buffers(n, dimensions, 0, edges).unwrap();
+        let workspace = |name| {
+            let entry = plan.iter().find(|entry| entry.name == name).unwrap();
+            let crate::modern_layout::BufferLifetime::RepeatedBuild(count) = entry.lifetime else {
+                panic!("unexpected lifetime for {name}");
+            };
+            entry.bytes * count
+        };
+        let projected = width.min(n - 3);
+        assert_eq!(
+            workspace("spectral projected EVD scratch"),
+            dense::sym_eig_bytes(projected).unwrap()
+        );
+        let planned = workspace("spectral block bases and Ritz vectors")
+            + workspace("spectral packed application buffers")
+            + workspace("spectral projected matrices")
+            + workspace("spectral projected EVD scratch");
+        let mut rng = StdRng::seed_from_u64(42);
+        let (result, peak) = crate::allocation_probe::peak_during(pool, || {
+            block_spectral::solve(BaseOperator::Sparse(graph), dimensions + 1, width, &mut rng)
+        });
+        let solution = result.unwrap();
+        assert_eq!(solution.pairs.len(), dimensions + 1);
+        assert!(
+            peak <= planned,
+            "n={n}: block solver peak {peak} > plan {planned}"
+        );
+    }
+
+    #[test]
+    fn checked_host_reservation_rejects_overflow() {
+        assert!(reserved_vec::<u64>(usize::MAX, "test reservation").is_err());
+        assert_eq!(reserved_vec::<u64>(8, "test reservation").unwrap().len(), 0);
     }
 
     #[test]
@@ -1710,6 +2060,23 @@ mod solver_tests {
     fn external_spectral_probe() {
         use std::time::Instant;
 
+        fn solver_error(error: UmapError) -> serde_json::Value {
+            let variant = match &error {
+                UmapError::InvalidConfig(_) => "InvalidConfig",
+                UmapError::InvalidInput(_) => "InvalidInput",
+                UmapError::BackendUnavailable(_) => "BackendUnavailable",
+                UmapError::Numerical(_) => "Numerical",
+                UmapError::SpectralConvergence(_) => "SpectralConvergence",
+                UmapError::Overflow(_) => "Overflow",
+                UmapError::Capacity(_) => "Capacity",
+                UmapError::Memory(_) => "Memory",
+            };
+            serde_json::json!({
+                "solver_error": {"variant": variant, "message": error.to_string()},
+                "fallback": false,
+            })
+        }
+
         let request_path = std::env::var_os("CUSCAN_SPECTRAL_REQUEST")
             .expect("CUSCAN_SPECTRAL_REQUEST must name a graph JSON file");
         let response_path = std::env::var_os("CUSCAN_SPECTRAL_RESPONSE")
@@ -1761,8 +2128,19 @@ mod solver_tests {
                 // protocol. Entropy acquisition is outside the solver clock.
                 let mut rng = StdRng::seed_from_u64(rand::rng().random());
                 let started = Instant::now();
-                let solution = solve_spectral(BaseOperator::Sparse(&graph), dimensions, &mut rng)
-                    .expect("runtime spectral solver must not fail or fall back");
+                let solution =
+                    match solve_spectral(BaseOperator::Sparse(&graph), dimensions, &mut rng) {
+                        Ok(solution) => solution,
+                        Err(error) => {
+                            std::fs::write(
+                                response_path,
+                                serde_json::to_vec_pretty(&solver_error(error))
+                                    .expect("serialize runtime solver error"),
+                            )
+                            .expect("write runtime solver error");
+                            return;
+                        }
+                    };
                 let elapsed = started.elapsed().as_secs_f64();
                 diagnostics.push(solution.diagnostics);
                 std::hint::black_box(solution.modes);
@@ -1805,7 +2183,7 @@ mod solver_tests {
                 "fallback": false,
                 "elapsed_seconds": started.elapsed().as_secs_f64(),
             }),
-            Err(error) => panic!("strict spectral probe failed: {error}"),
+            Err(error) => solver_error(error),
         };
         std::fs::write(
             response_path,

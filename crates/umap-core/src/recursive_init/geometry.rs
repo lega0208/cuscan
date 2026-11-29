@@ -1,11 +1,8 @@
 //! Host-side geometry for recursive initialization.
 
 use super::graph::HostCsr;
+use crate::dense::{self, ColMat, ColRef, gemm_nn_into, gemm_nt_into, gemm_tn};
 use crate::{Result, UmapError};
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::matmul::matmul;
-use faer::linalg::{householder, qr::no_pivoting::factor, svd};
-use faer::{Accum, Conj, Mat, MatRef, Par, Spec};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -28,14 +25,8 @@ fn size(a: usize, b: usize, name: &'static str) -> Result<usize> {
     a.checked_mul(b).ok_or(UmapError::Overflow(name))
 }
 
-// faer 0.24 pads each f64 matrix column to a 64-byte boundary.
 fn matrix_bytes(rows: usize, cols: usize) -> Result<usize> {
-    let padded = rows
-        .checked_add(7)
-        .ok_or(UmapError::Overflow("geometry matrix"))?
-        / 8
-        * 8;
-    let bytes = size(size(padded, cols, "geometry matrix")?, 8, "geometry matrix")?;
+    let bytes = size(size(rows, cols, "geometry matrix")?, 8, "geometry matrix")?;
     if bytes > isize::MAX as usize {
         return Err(UmapError::Overflow("geometry matrix"));
     }
@@ -47,32 +38,6 @@ fn sum_bytes(parts: &[usize]) -> Result<usize> {
         a.checked_add(b)
             .ok_or(UmapError::Overflow("geometry allocations"))
     })
-}
-
-fn scratch_bytes(req: faer::dyn_stack::StackReq) -> Result<usize> {
-    if req.align_bytes() == 0 || req.size_bytes() > isize::MAX as usize {
-        return Err(UmapError::Overflow("geometry scratch"));
-    }
-    Ok(req.size_bytes())
-}
-
-fn svd_sizes(m: usize, n: usize) -> Result<usize> {
-    let k = m.min(n);
-    let u = matrix_bytes(m, k)?;
-    let v = matrix_bytes(n, k)?;
-    let diagonal = size(k, 8, "SVD diagonal")?;
-    let scratch = std::panic::catch_unwind(|| {
-        svd::svd_scratch::<f64>(
-            m,
-            n,
-            svd::ComputeSvdVectors::Thin,
-            svd::ComputeSvdVectors::Thin,
-            Par::Seq,
-            Spec::default(),
-        )
-    })
-    .map_err(|_| UmapError::Overflow("SVD scratch"))?;
-    sum_bytes(&[u, v, diagonal, scratch_bytes(scratch)?])
 }
 
 /// Peak live anchor-stage allocations, excluding caller-owned input data.
@@ -89,18 +54,6 @@ pub(crate) fn anchor_allocation_bytes(
         .checked_add(8)
         .ok_or(UmapError::Overflow("anchor oversamples"))?;
     let k = m.min(width);
-    let block = factor::recommended_block_size::<f64>(m, width);
-    let qr_coeff = matrix_bytes(block, k)?;
-    let qr_scratch = std::panic::catch_unwind(|| {
-        factor::qr_in_place_scratch::<f64>(m, width, block, Par::Seq, Spec::default())
-    })
-    .map_err(|_| UmapError::Overflow("QR scratch"))?;
-    let householder_scratch = std::panic::catch_unwind(|| {
-        householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
-            m, block, k,
-        )
-    })
-    .map_err(|_| UmapError::Overflow("Householder scratch"))?;
     let retained = sum_bytes(&[
         size(s, size_of::<usize>(), "anchor sample")?,
         n,
@@ -114,13 +67,10 @@ pub(crate) fn anchor_allocation_bytes(
     let qr_peak = sum_bytes(&[
         retained,
         matrix_bytes(m, width)?,
-        qr_coeff,
-        scratch_bytes(qr_scratch)?,
-        q,
-        scratch_bytes(householder_scratch)?,
+        dense::thin_q_bytes(m, width)?,
     ])?;
     let after_q = sum_bytes(&[retained, q, matrix_bytes(k, p)?])?;
-    let svd_peak = sum_bytes(&[after_q, svd_sizes(k, p)?])?;
+    let svd_peak = sum_bytes(&[after_q, dense::thin_svd_bytes(k, p)?])?;
     let r = k.min(p);
     let final_peak = sum_bytes(&[
         after_q,
@@ -141,7 +91,7 @@ pub(crate) fn anchor_allocation_bytes(
 pub(crate) fn procrustes_allocation_bytes(d: usize) -> Result<usize> {
     let mat = matrix_bytes(d, d)?;
     let means = size(d, 16, "procrustes means")?;
-    let svd_peak = sum_bytes(&[means, mat, svd_sizes(d, d)?])?;
+    let svd_peak = sum_bytes(&[means, mat, dense::thin_svd_bytes(d, d)?])?;
     let rotation_peak = sum_bytes(&[
         means,
         mat,
@@ -150,117 +100,30 @@ pub(crate) fn procrustes_allocation_bytes(d: usize) -> Result<usize> {
         mat,
         mat,
         mat,
+        size(d, 8, "procrustes singular values")?,
         size(d, 4, "procrustes row")?,
     ])?;
     Ok(svd_peak.max(rotation_peak))
 }
 
-fn matrix(rows: usize, cols: usize, name: &'static str) -> Result<Mat<f64>> {
-    let mut result = Mat::new();
-    result
-        .try_reserve(rows, cols)
-        .map_err(|_| UmapError::Memory(format!("cannot allocate {name}")))?;
-    result.resize_with(rows, cols, |_, _| 0.0);
-    Ok(result)
-}
-
-fn product(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-    assert_eq!(a.ncols(), b.nrows());
-    let mut result = matrix(a.nrows(), b.ncols(), "geometry product")?;
-    // faer 0.24.4 uses allocation-free nano-gemm for products of at most
-    // 16^3 scalar operations; larger products can allocate an infallible
-    // thread-local packing buffer even with Par::Seq. Keep each call below
-    // that threshold while retaining its SIMD kernels. The output matrix is
-    // the only product allocation and is already included in stage sizing.
-    const TILE: usize = 16;
-    for col in (0..b.ncols()).step_by(TILE) {
-        let cols = (b.ncols() - col).min(TILE);
-        for row in (0..a.nrows()).step_by(TILE) {
-            let rows = (a.nrows() - row).min(TILE);
-            for inner in (0..a.ncols()).step_by(TILE) {
-                let depth = (a.ncols() - inner).min(TILE);
-                matmul(
-                    result.as_mut().submatrix_mut(row, col, rows, cols),
-                    if inner == 0 {
-                        Accum::Replace
-                    } else {
-                        Accum::Add
-                    },
-                    a.submatrix(row, inner, rows, depth),
-                    b.submatrix(inner, col, depth, cols),
-                    1.0,
-                    Par::Seq,
-                );
-            }
-        }
-    }
-    Ok(result)
-}
-
-// The low-level faer calls explicitly use sequential execution, independently of
-// the global rayon pool. Thin factors avoid quadratic allocations in row count.
-fn thin_svd(a: &Mat<f64>) -> Result<(Mat<f64>, Vec<f64>, Mat<f64>)> {
-    let (m, n) = a.shape();
-    let k = m.min(n);
-    let mut u = matrix(m, k, "SVD left factor")?;
-    let mut s = zeros::<f64>(k, "SVD singular values")?;
-    let mut v = matrix(n, k, "SVD right factor")?;
-    let req = svd::svd_scratch::<f64>(
-        m,
-        n,
-        svd::ComputeSvdVectors::Thin,
-        svd::ComputeSvdVectors::Thin,
-        Par::Seq,
-        Spec::default(),
-    );
-    let mut buffer = MemBuffer::try_new(req)
-        .map_err(|_| UmapError::Memory("cannot allocate SVD scratch".into()))?;
-    svd::svd(
-        a.as_ref(),
-        faer::ColMut::from_slice_mut(&mut s).as_diagonal_mut(),
-        Some(u.as_mut()),
-        Some(v.as_mut()),
-        Par::Seq,
-        MemStack::new(&mut buffer),
-        Spec::default(),
-    )
-    .map_err(|e| UmapError::Numerical(format!("recursive SVD failed: {e:?}")))?;
-    Ok((u, s, v))
-}
-
-fn thin_q(mut y: Mat<f64>) -> Result<Mat<f64>> {
-    let (m, n) = y.shape();
-    let k = m.min(n);
-    let block = factor::recommended_block_size::<f64>(m, n);
-    let mut coeff = matrix(block, k, "QR coefficients")?;
-    let req = factor::qr_in_place_scratch::<f64>(m, n, block, Par::Seq, Spec::default());
-    let mut buffer = MemBuffer::try_new(req)
-        .map_err(|_| UmapError::Memory("cannot allocate QR scratch".into()))?;
-    factor::qr_in_place(
-        y.as_mut(),
-        coeff.as_mut(),
-        Par::Seq,
-        MemStack::new(&mut buffer),
-        Spec::default(),
-    );
-    let mut q = matrix(m, k, "QR factor")?;
-    for i in 0..k {
-        q[(i, i)] = 1.0;
-    }
-    let req = householder::apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(
-        m, block, k,
-    );
-    let mut buffer = MemBuffer::try_new(req)
-        .map_err(|_| UmapError::Memory("cannot allocate Householder scratch".into()))?;
-    householder::apply_block_householder_sequence_on_the_left_in_place_with_conj(
-        y.as_ref(),
-        coeff.as_ref(),
-        Conj::No,
-        q.as_mut(),
-        Par::Seq,
-        MemStack::new(&mut buffer),
-    );
-    Ok(q)
+fn dense_anchor_factors(
+    matrix: ColRef<'_>,
+    omega: ColRef<'_>,
+) -> Result<(ColMat, Vec<f64>, ColMat)> {
+    let (m, p, width) = (matrix.nrows(), matrix.ncols(), omega.ncols());
+    let mut first = ColMat::try_zeros(m, width, "anchor first")?;
+    gemm_nn_into(&mut first, matrix, omega, 1.0, false);
+    let mut power = ColMat::try_zeros(p, width, "anchor power")?;
+    gemm_tn(matrix, first.as_ref(), &mut power);
+    let mut y = ColMat::try_zeros(m, width, "anchor power iteration")?;
+    gemm_nn_into(&mut y, matrix, power.as_ref(), 1.0, false);
+    let q = dense::thin_q(y)?;
+    let mut b = ColMat::try_zeros(q.ncols(), p, "anchor projected matrix")?;
+    gemm_tn(q.as_ref(), matrix, &mut b);
+    let dense::Svd { u, s, v } = dense::thin_svd(b.as_ref())?;
+    let mut projected = ColMat::try_zeros(m, u.ncols(), "anchor projected scores")?;
+    gemm_nn_into(&mut projected, q.as_ref(), u.as_ref(), 1.0, false);
+    Ok((projected, s, v))
 }
 
 /// Construct a sampled PCA anchor. `data` is a row-major n by features matrix.
@@ -313,7 +176,7 @@ pub(crate) fn anchor_reference(
     } else {
         (s, features)
     };
-    let mut matrix = self::matrix(m, p, "centered anchor sample")?;
+    let mut matrix = ColMat::try_zeros(m, p, "centered anchor sample")?;
     for i in 0..m {
         for j in 0..p {
             let (row, col) = if transposed { (j, i) } else { (i, j) };
@@ -323,7 +186,7 @@ pub(crate) fn anchor_reference(
     let width = dimensions
         .checked_add(8)
         .ok_or(UmapError::Overflow("anchor oversamples"))?;
-    let mut omega = self::matrix(p, width, "anchor Gaussian matrix")?;
+    let mut omega = ColMat::try_zeros(p, width, "anchor Gaussian matrix")?;
     let mut spare = None;
     for i in 0..p {
         for j in 0..width {
@@ -339,13 +202,8 @@ pub(crate) fn anchor_reference(
         }
     }
     // Power iteration without intermediate normalization: Y = M(Mᵀ(MΩ)).
-    let first = product(matrix.as_ref(), omega.as_ref())?;
-    let power = product(matrix.as_ref().transpose(), first.as_ref())?;
-    let q = thin_q(product(matrix.as_ref(), power.as_ref())?)?;
-    let b = product(q.as_ref().transpose(), matrix.as_ref())?;
-    let (u, singular, v) = thin_svd(&b)?;
+    let (projected, singular, v) = dense_anchor_factors(matrix.as_ref(), omega.as_ref())?;
     let rank = dimensions.min(s).min(features);
-    let projected = product(q.as_ref(), u.as_ref())?;
     let mut values = zeros::<f32>(
         size(n, dimensions, "anchor coordinates")?,
         "anchor coordinates",
@@ -619,7 +477,7 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
         return Ok(());
     }
     let scale = (a_norm * x_norm).sqrt();
-    let mut covariance = matrix(d, d, "procrustes covariance")?;
+    let mut covariance = ColMat::try_zeros(d, d, "procrustes covariance")?;
     for j in 0..d {
         for k in 0..d {
             covariance[(j, k)] = {
@@ -634,11 +492,37 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
             };
         }
     }
-    let (mut u, _, v) = thin_svd(&covariance)?;
-    let mut rotation = product(u.as_ref(), v.as_ref().transpose())?;
+    let rotation = optimal_rotation(covariance.as_ref())?;
+    let mut row = zeros::<f32>(d, "procrustes row")?;
+    for i in 0..n {
+        for j in 0..d {
+            row[j] = (0..d)
+                .map(|k| f64::from(layout[i * d + k]) * rotation[(k, j)])
+                .sum::<f64>() as f32;
+        }
+        if !row.iter().all(|x| x.is_finite()) {
+            return Err(UmapError::Numerical("non-finite recursive rotation".into()));
+        }
+        layout[i * d..(i + 1) * d].copy_from_slice(&row);
+    }
+    Ok(())
+}
+
+fn optimal_rotation(c: ColRef<'_>) -> Result<ColMat> {
+    let d = c.nrows();
+    assert_eq!(d, c.ncols());
+    let dense::Svd {
+        mut u,
+        s: _singular,
+        v,
+    } = dense::thin_svd(c)?;
+    let mut rotation = ColMat::try_zeros(d, d, "procrustes rotation")?;
+    gemm_nt_into(&mut rotation, u.as_ref(), v.as_ref());
     // Pivoted elimination determines the sign without changing the rotation.
-    let mut work = matrix(d, d, "procrustes determinant")?;
-    work.as_mut().copy_from(rotation.as_ref());
+    let mut work = ColMat::try_zeros(d, d, "procrustes determinant")?;
+    for j in 0..d {
+        work.col_mut(j).copy_from_slice(rotation.col(j));
+    }
     let mut determinant = 1.0;
     for j in 0..d {
         let mut pivot = j;
@@ -670,62 +554,268 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
         for i in 0..d {
             u[(i, d - 1)] = -u[(i, d - 1)];
         }
-        rotation = product(u.as_ref(), v.as_ref().transpose())?;
+        gemm_nt_into(&mut rotation, u.as_ref(), v.as_ref());
     }
-    let mut row = zeros::<f32>(d, "procrustes row")?;
-    for i in 0..n {
-        for j in 0..d {
-            row[j] = (0..d)
-                .map(|k| f64::from(layout[i * d + k]) * rotation[(k, j)])
-                .sum::<f64>() as f32;
-        }
-        if !row.iter().all(|x| x.is_finite()) {
-            return Err(UmapError::Numerical("non-finite recursive rotation".into()));
-        }
-        layout[i * d..(i + 1) * d].copy_from_slice(&row);
-    }
-    Ok(())
+    Ok(rotation)
 }
 
 #[cfg(test)]
 mod sizing_tests {
     use super::*;
+    use rand::SeedableRng;
 
     #[test]
-    fn tiled_product_handles_transposes_and_partial_tiles() {
-        let mut left = matrix(35, 19, "test").unwrap();
-        let mut right = matrix(23, 19, "test").unwrap();
-        for j in 0..19 {
-            for i in 0..35 {
-                left[(i, j)] = (i as f64 - j as f64) / 7.0;
+    fn anchor_matches_planted_pca() {
+        for n in [3000, 8] {
+            let p = 12;
+            let mut data = vec![0.0f32; n * p];
+            for i in 0..n {
+                for k in 1..n.min(p) {
+                    let score = (2.0 / n as f64).sqrt()
+                        * (std::f64::consts::PI * (i as f64 + 0.5) * k as f64 / n as f64).cos();
+                    let j = (k * 5) % p;
+                    let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
+                    data[i * p + j] =
+                        (j as f64 * 0.1 + sign * 10.0 * 2.0f64.powi(1 - k as i32) * score) as f32;
+                }
             }
-            for i in 0..23 {
-                right[(i, j)] = (i as f64 + j as f64) / 11.0;
+            let mut rng = StdRng::seed_from_u64(1);
+            let anchor = anchor_reference(&data, n, p, 2, n, &mut rng).unwrap();
+            assert!(anchor.mask.iter().all(|&x| x));
+            for axis in 0..2 {
+                let scores: Vec<f64> = (0..n)
+                    .map(|i| {
+                        (std::f64::consts::PI * (i as f64 + 0.5) * (axis + 1) as f64 / n as f64)
+                            .cos()
+                    })
+                    .collect();
+                let min = scores.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut direct: f64 = 0.0;
+                let mut flipped: f64 = 0.0;
+                for i in 0..n {
+                    let expected = 10.0 * (scores[i] - min) / (max - min);
+                    let actual = f64::from(anchor.values[i * 2 + axis]);
+                    direct = direct.max((actual - expected).abs());
+                    flipped = flipped.max((actual - (10.0 - expected)).abs());
+                }
+                assert!(
+                    direct.min(flipped) < 1e-4,
+                    "n={n} axis={axis}: {direct} {flipped}"
+                );
             }
         }
-        let actual = product(left.as_ref(), right.as_ref().transpose()).unwrap();
-        for j in 0..23 {
-            for i in 0..35 {
-                let expected: f64 = (0..19).map(|k| left[(i, k)] * right[(j, k)]).sum();
-                assert!((actual[(i, j)] - expected).abs() < 1e-10);
-            }
-        }
-        let empty = product(
-            matrix(3, 0, "test").unwrap().as_ref(),
-            matrix(0, 2, "test").unwrap().as_ref(),
-        )
-        .unwrap();
-        assert_eq!(empty[(2, 1)], 0.0);
     }
 
     #[test]
-    fn matrix_sizing_accounts_for_faer_column_padding() {
-        for (rows, cols) in [(1, 3), (8, 2), (9, 4)] {
-            let mat = matrix(rows, cols, "test").unwrap();
-            assert_eq!(
-                matrix_bytes(rows, cols).unwrap(),
-                mat.as_ref().col_stride() as usize * cols * 8
+    fn anchor_rank_deficient_and_constant() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let a = anchor_reference(&[3.0; 96], 32, 3, 2, 32, &mut rng).unwrap();
+        assert!(a.values.iter().all(|&v| v == 0.0));
+        let data: Vec<f32> = (0..32)
+            .flat_map(|i| [i as f32, 2.0 * i as f32, -3.0 * i as f32])
+            .collect();
+        let a = anchor_reference(&data, 32, 3, 2, 13, &mut rng).unwrap();
+        assert_eq!(a.mask.iter().filter(|&&x| x).count(), 13);
+        for i in 0..32 {
+            for axis in 0..2 {
+                let x = a.values[i * 2 + axis];
+                assert!(x.is_finite() && (0.0..=10.0).contains(&x));
+                if !a.mask[i] {
+                    assert_eq!(x, 0.0);
+                }
+            }
+        }
+        let selected: Vec<usize> = (0..32).filter(|&i| a.mask[i]).collect();
+        let low = selected[0] as f32;
+        let high = *selected.last().unwrap() as f32;
+        for i in selected {
+            let expected = 10.0 * (i as f32 - low) / (high - low);
+            let actual = a.values[i * 2];
+            assert!(
+                (actual - expected)
+                    .abs()
+                    .min((actual - (10.0 - expected)).abs())
+                    < 1e-4
             );
+        }
+    }
+
+    #[test]
+    fn anchor_svd_flip_sign_rule() {
+        let data: Vec<f32> = [-4.0, -1.0, 0.0, 2.0, 3.0]
+            .into_iter()
+            .flat_map(|x| [x, 2.0 * x])
+            .collect();
+        let a = anchor_reference(&data, 5, 2, 1, 5, &mut StdRng::seed_from_u64(7)).unwrap();
+        assert!(a.values[0] > a.values[4]);
+    }
+
+    #[test]
+    fn procrustes_applies_covariance_rotation() {
+        let input = [1.0_f32, 0.0, -1.0, 0.0, 0.0, 2.0, 0.0, -2.0, 3.0, 4.0];
+        let anchor = Anchor {
+            values: vec![0.0, 2.0, 0.0, -2.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            mask: vec![true, true, true, true, false],
+            dimensions: 2,
+        };
+        // Masked rows have zero means; the positive covariance scale does not alter R.
+        let covariance = ColMat::try_from_fn(2, 2, "test", |j, k| {
+            (0..4)
+                .map(|i| f64::from(input[2 * i + j]) * f64::from(anchor.values[2 * i + k]))
+                .sum()
+        })
+        .unwrap();
+        let rotation = optimal_rotation(covariance.as_ref()).unwrap();
+        let mut layout = input;
+        procrustes_align(&mut layout, &anchor).unwrap();
+        for i in 0..5 {
+            for j in 0..2 {
+                let expected = (0..2)
+                    .map(|k| f64::from(input[2 * i + k]) * rotation[(k, j)])
+                    .sum::<f64>();
+                assert!((f64::from(layout[2 * i + j]) - expected).abs() <= 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn procrustes_is_proper_and_optimal() {
+        for angle in [-2.1f64, -0.3, 0.0, 0.8, 2.4] {
+            let (s, c) = angle.sin_cos();
+            let covariance =
+                ColMat::try_from_fn(2, 2, "test", |i, j| [[c, -s], [s, c]][i][j]).unwrap();
+            let r = optimal_rotation(covariance.as_ref()).unwrap();
+            for i in 0..2 {
+                for j in 0..2 {
+                    assert!((r[(i, j)] - covariance[(i, j)]).abs() < 1e-12);
+                }
+            }
+            assert!((r[(0, 0)] * r[(1, 1)] - r[(0, 1)] * r[(1, 0)] - 1.0).abs() < 1e-12);
+        }
+        for d in [3, 5] {
+            for reflected in [false, true] {
+                for degenerate in [false, true] {
+                    let mut u = ColMat::try_zeros(d, d, "test U").unwrap();
+                    let mut v = ColMat::try_zeros(d, d, "test V").unwrap();
+                    for i in 0..d {
+                        u[(i, i)] = 1.0;
+                        v[(i, i)] = 1.0;
+                    }
+                    let (s, c) = 0.37f64.sin_cos();
+                    u[(0, 0)] = c;
+                    u[(0, 1)] = -s;
+                    u[(1, 0)] = s;
+                    u[(1, 1)] = c;
+                    let (s, c) = (-0.61f64).sin_cos();
+                    v[(1, 1)] = c;
+                    v[(1, 2)] = -s;
+                    v[(2, 1)] = s;
+                    v[(2, 2)] = c;
+                    if reflected {
+                        for i in 0..d {
+                            u[(i, d - 1)] = -u[(i, d - 1)];
+                        }
+                    }
+                    let sigma: Vec<f64> = (0..d)
+                        .map(|k| {
+                            if degenerate && k >= d - 2 {
+                                0.0
+                            } else {
+                                (d - k) as f64
+                            }
+                        })
+                        .collect();
+                    let cov = ColMat::try_from_fn(d, d, "test covariance", |i, j| {
+                        (0..d).map(|k| u[(i, k)] * sigma[k] * v[(j, k)]).sum()
+                    })
+                    .unwrap();
+                    let expected = ColMat::try_from_fn(d, d, "test optimum", |i, j| {
+                        (0..d)
+                            .map(|k| {
+                                u[(i, k)]
+                                    * v[(j, k)]
+                                    * if reflected && k == d - 1 { -1.0 } else { 1.0 }
+                            })
+                            .sum()
+                    })
+                    .unwrap();
+                    let actual = optimal_rotation(cov.as_ref()).unwrap();
+                    let mut objective = 0.0;
+                    let mut optimum = 0.0;
+                    let mut norm = 0.0;
+                    for i in 0..d {
+                        for j in 0..d {
+                            let dot: f64 = (0..d).map(|k| actual[(k, i)] * actual[(k, j)]).sum();
+                            assert!((dot - if i == j { 1.0 } else { 0.0 }).abs() < 1e-12);
+                            if !degenerate {
+                                assert!((actual[(i, j)] - expected[(i, j)]).abs() < 1e-12);
+                            }
+                            objective += actual[(i, j)] * cov[(i, j)];
+                            optimum += expected[(i, j)] * cov[(i, j)];
+                            norm += cov[(i, j)] * cov[(i, j)];
+                        }
+                    }
+                    assert!(objective >= optimum - 1e-12 * norm.sqrt());
+                    let mut work: Vec<Vec<f64>> = (0..d)
+                        .map(|i| (0..d).map(|j| actual[(i, j)]).collect())
+                        .collect();
+                    let mut det = 1.0;
+                    for j in 0..d {
+                        let pivot = (j..d)
+                            .max_by(|&a, &b| work[a][j].abs().total_cmp(&work[b][j].abs()))
+                            .unwrap();
+                        if pivot != j {
+                            work.swap(pivot, j);
+                            det = -det;
+                        }
+                        let diag = work[j][j];
+                        det *= diag;
+                        for i in j + 1..d {
+                            let f = work[i][j] / diag;
+                            for k in j + 1..d {
+                                work[i][k] -= f * work[j][k];
+                            }
+                        }
+                    }
+                    assert!((det - 1.0).abs() < 1e-12);
+                }
+            }
+        }
+        let anchor = Anchor {
+            values: vec![0.0, 0.0, 1.0, 0.0, 2.0, 0.0],
+            mask: vec![true; 3],
+            dimensions: 2,
+        };
+        let mut layout = vec![0.0, 0.0, 0.0, 1.0, 0.0, 2.0];
+        procrustes_align(&mut layout, &anchor).unwrap();
+        assert!(layout.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn geometry_stays_within_planned_peak() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (n, p, sample) in [(80, 5, 64), (20, 30, 8)] {
+            let data: Vec<f32> = (0..n * p)
+                .map(|i| ((i as f64 * 0.13).sin() + (i as f64 * 0.017).cos()) as f32)
+                .collect();
+            let mut rng = StdRng::seed_from_u64(1);
+            let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
+                anchor_reference(&data, n, p, 2, sample, &mut rng)
+            });
+            let anchor = result.unwrap();
+            let bound = anchor_allocation_bytes(n, p, 2, sample).unwrap();
+            assert!(peak <= bound, "anchor {n}x{p}: {peak} > {bound}");
+            let mut layout: Vec<f32> = (0..n * 2).map(|i| (i as f32 * 0.13).sin()).collect();
+            let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
+                procrustes_align(&mut layout, &anchor)
+            });
+            result.unwrap();
+            let bound = procrustes_allocation_bytes(2).unwrap();
+            assert!(peak <= bound, "procrustes: {peak} > {bound}");
         }
     }
 

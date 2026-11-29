@@ -23,7 +23,16 @@ import traceback
 
 import numpy as np
 import scipy
-from check_spectral import graph_arrays, symmetric_operator
+from check_spectral import (
+    PROBE_OUTPUT,
+    PROBE_TEST,
+    capture_probe_output,
+    check_solver_error,
+    failure_record,
+    graph_arrays,
+    symmetric_operator,
+    write_evidence,
+)
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import eigsh
 
@@ -35,7 +44,6 @@ SEED = 42
 RESIDUAL_LIMIT = 1e-6
 GRAM_LIMIT = 1e-8
 RATIO_LIMIT = 2.0
-PROBE_TEST = "standard_umap::init::solver_tests::external_spectral_probe"
 THREAD_ENV_KEYS = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -175,15 +183,19 @@ def _invoke_runtime(graph, dimensions, test_runner):
                 env=env,
             )
         except subprocess.TimeoutExpired as exc:
+            capture_probe_output(exc.stdout, exc.stderr)
             evidence = {
                 "command": command,
                 "timeout_seconds": TIMEOUT_SECONDS,
                 "stdout": _as_text(exc.stdout),
                 "stderr": _as_text(exc.stderr),
             }
-            raise HarnessError(
+            error = HarnessError(
                 f"native spectral runtime child exceeded {TIMEOUT_SECONDS}s", evidence
-            ) from exc
+            )
+            error.kind = "timeout"
+            raise error from exc
+        capture_probe_output(child.stdout, child.stderr)
         evidence = {
             "command": command,
             "returncode": child.returncode,
@@ -206,6 +218,12 @@ def _invoke_runtime(graph, dimensions, test_runner):
 
         if not isinstance(result, dict):
             raise HarnessError("native runtime response must be a JSON object", evidence)
+        if result.get("fallback") is not False:
+            raise HarnessError(
+                f"native runtime response fallback must be False; got {result.get('fallback')!r}",
+                evidence,
+            )
+        check_solver_error(result)
         expected_flags = {"runtime": True, "fallback": False, "unseeded": True}
         for field, expected in expected_flags.items():
             if result.get(field) is not expected:
@@ -520,7 +538,7 @@ def _aggregate_graph(
 
 def _failure(case, exc):
     return {
-        "case": case,
+        **failure_record(case, exc),
         "error": str(exc),
         "type": type(exc).__name__,
         "evidence": getattr(exc, "evidence", {}),
@@ -530,6 +548,11 @@ def _failure(case, exc):
 
 def _run_harness(args):
     frozen_root = args.frozen_root
+    input_paths = getattr(args, "graph", None) or [
+        frozen_root / f"rust-{kind}-{size}-42" / "spectral-graph.npz"
+        for kind in ("raw", "unique")
+        for size in (15000, 50000)
+    ]
     test_runner = args.test_runner.resolve()
     script_path = pathlib.Path(__file__).resolve()
     repository = script_path.parent.parent
@@ -546,6 +569,7 @@ def _run_harness(args):
         "status": "running",
         "timeout_seconds": TIMEOUT_SECONDS,
         "configuration": {
+            "inputs": [str(path) for path in input_paths],
             "dimensions": DIMENSIONS,
             "seed": SEED,
             "runtime": True,
@@ -622,10 +646,10 @@ def _run_harness(args):
         report["status"] = "failed"
         return report
 
-    for kind in ("raw", "unique"):
-        for size in (15000, 50000):
-            source_path = frozen_root / f"rust-{kind}-{size}-42" / "spectral-graph.npz"
+    for paths in (input_paths,):
+        for source_path in paths:
             name = str(source_path)
+            PROBE_OUTPUT.clear()
             try:
                 if not source_path.is_file():
                     raise FileNotFoundError(f"required frozen graph missing: {source_path}")
@@ -644,7 +668,11 @@ def _run_harness(args):
                             _run_component(component_name, component_graph, DIMENSIONS, test_runner)
                         )
                     except Exception as exc:
-                        component_failures.append(_failure(component_name, exc))
+                        failure = _failure(component_name, exc)
+                        failure.update(
+                            write_evidence(args.failures, component_name, SEED, PROBE_OUTPUT)
+                        )
+                        component_failures.append(failure)
                 if component_failures:
                     report["failures"].extend(component_failures)
                     graph_result = {
@@ -673,23 +701,26 @@ def _run_harness(args):
                         "passed" if graph_result["passes_runtime_gate"] else "failed"
                     )
                     if not graph_result["passes_runtime_gate"]:
-                        report["failures"].append(
-                            _failure(
-                                name,
-                                HarnessError(
-                                    f"{name}: median Rust/SciPy runtime ratio "
-                                    f"{graph_result['median_rust_over_scipy']:.6g} exceeds "
-                                    f"{RATIO_LIMIT:.3g}",
-                                    {
-                                        "ratio": graph_result["median_rust_over_scipy"],
-                                        "limit": RATIO_LIMIT,
-                                    },
-                                ),
-                            )
+                        failure = _failure(
+                            name,
+                            HarnessError(
+                                f"{name}: median Rust/SciPy runtime ratio "
+                                f"{graph_result['median_rust_over_scipy']:.6g} exceeds "
+                                f"{RATIO_LIMIT:.3g}",
+                                {
+                                    "ratio": graph_result["median_rust_over_scipy"],
+                                    "limit": RATIO_LIMIT,
+                                },
+                            ),
                         )
+                        failure["kind"] = "runtime_ratio"
+                        failure.update(write_evidence(args.failures, name, SEED, PROBE_OUTPUT))
+                        report["failures"].append(failure)
                 report["graphs"].append(graph_result)
             except Exception as exc:
-                report["failures"].append(_failure(name, exc))
+                failure = _failure(name, exc)
+                failure.update(write_evidence(args.failures, name, SEED, PROBE_OUTPUT))
+                report["failures"].append(failure)
 
     report["status"] = "passed" if not report["failures"] else "failed"
     return report
@@ -709,6 +740,7 @@ def _parse_args():
         type=pathlib.Path,
         default=pathlib.Path("artifacts/approved-plan-baseline"),
     )
+    parser.add_argument("--graph", type=pathlib.Path, action="append")
     parser.add_argument(
         "--test-runner",
         type=pathlib.Path,
@@ -768,7 +800,10 @@ def main():
         raise SystemExit(1)
     print(json.dumps(report, indent=2, allow_nan=False))
     if report.get("status") != "passed":
-        raise SystemExit(1)
+        failures = report.get("failures", [])
+        raise SystemExit(
+            1 if not failures or any(f["kind"] == "infrastructure" for f in failures) else 3
+        )
 
 
 if __name__ == "__main__":
