@@ -10,6 +10,9 @@ Then run from the repository root:
 
     uv run --no-sync python comparison/compare_stages.py [--html stages.html]
 
+Pass --input data.parquet (optionally --sample-size N) to use the `embeddings` list column
+instead of the synthetic generator; rows/features are then taken from the data.
+
 Both implementations fit the same clustered float32 input (the generator from
 scripts/compare_umap_spans.py with configurable center scale/noise) in separate subprocesses.
 By default Rust performs one cold fit, including CubeCL kernel JIT in that process (on-disk
@@ -97,6 +100,36 @@ def make_clustered_input(
     rng.shuffle(labels)
     matrix = centers[labels] + rng.normal(0.0, noise, size=(rows, features)).astype(np.float32)
     matrix.astype("<f4", copy=False).tofile(destination)
+
+
+PARQUET_COLUMN = "embeddings"
+
+
+def load_parquet(path: Path, sample_size: int | None, seed: int) -> Any:
+    """Load the `embeddings` list column as a finite C-ordered float32 matrix."""
+    import numpy as np
+    import polars as pl
+
+    try:
+        data = pl.scan_parquet(path).select(PARQUET_COLUMN).collect()
+    except Exception as error:
+        raise ValueError(
+            f"could not read {PARQUET_COLUMN!r} from parquet {path}: {error}"
+        ) from error
+    if sample_size is not None and sample_size < data.height:
+        data = data.sample(n=sample_size, seed=seed, shuffle=True)
+    try:
+        matrix = np.asarray(data.get_column(PARQUET_COLUMN).to_list(), dtype=np.float32)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{PARQUET_COLUMN} must contain rectangular numeric vectors") from error
+    if (
+        matrix.ndim != 2
+        or matrix.shape[0] < 2
+        or matrix.shape[1] < 1
+        or not np.isfinite(matrix).all()
+    ):
+        raise ValueError("input must be finite with at least 2 rows and 1 feature")
+    return np.asarray(matrix, dtype="<f4", order="C")
 
 
 def _python_worker(args: argparse.Namespace) -> None:
@@ -336,6 +369,16 @@ def main() -> int:
         action="store_true",
         help="seed umap-learn (forces single-threaded layout); default is unseeded, all threads",
     )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help=f"optional parquet with a {PARQUET_COLUMN!r} column (overrides --rows/--features)",
+    )
+    parser.add_argument(
+        "--sample-size",
+        type=_positive_int,
+        help="maximum parquet rows to sample (default: all rows)",
+    )
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument("--html", type=Path, help="write plotly bar charts to this HTML file")
     parser.add_argument("--json", type=Path, help="write raw per-run results to this JSON file")
@@ -354,7 +397,17 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as temp:
         input_path = Path(temp) / "input.f32le"
-        make_clustered_input(args.rows, args.features, args.center_scale, args.noise, input_path)
+        if args.input is not None:
+            try:
+                matrix = load_parquet(args.input, args.sample_size, args.seed)
+            except ValueError as error:
+                parser.error(str(error))
+            args.rows, args.features = matrix.shape
+            matrix.tofile(input_path)
+        else:
+            make_clustered_input(
+                args.rows, args.features, args.center_scale, args.noise, input_path
+            )
         input_sha256 = hashlib.sha256(input_path.read_bytes()).hexdigest()
         shared = [
             "--n-components",
@@ -433,8 +486,10 @@ def main() -> int:
             "search": args.search,
             "backend": args.backend,
             "seed": args.seed,
-            "center_scale": args.center_scale,
-            "noise": args.noise,
+            "input": None if args.input is None else str(args.input),
+            "sample_size": args.sample_size,
+            "center_scale": None if args.input is not None else args.center_scale,
+            "noise": None if args.input is not None else args.noise,
             "rust_runs": args.rust_runs,
             "seeded_python": args.seeded_python,
             "umap_learn_version": REFERENCE_VERSION,
