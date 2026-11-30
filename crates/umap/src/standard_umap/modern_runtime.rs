@@ -472,6 +472,7 @@ mod admission_tests {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preflight(
     device: &Device,
+    reclaim: cuscan_common::memory::Reclaim,
     stage: LayoutAdmissionStage,
     operation: LayoutOperation,
     h: usize,
@@ -630,19 +631,20 @@ pub(super) fn preflight(
             usize::try_from(memory.alignment)
                 .map_err(|_| UmapError::Overflow("device alignment"))?,
         )?;
-        let device_budget = cuscan_common::resolve_memory_budget(device, None)
-            .map_err(super::backend_choice::map_backend_error)?
-            .usable_bytes(0);
-        let (host_budget, separate_device) = if cpu {
-            (device_budget, None)
-        } else {
-            (
-                cuscan_common::host_usable_memory()
-                    .map_err(super::backend_choice::map_backend_error)?,
-                Some(device_budget),
-            )
-        };
-        future_peaks.admit_future(host_budget, separate_device)?;
+        super::memory_admission::admit(
+            device,
+            "modern preflight",
+            reclaim,
+            cuscan_common::memory::HostRead::Read,
+            |obs| {
+                future_peaks.admit_future(
+                    obs.host_usable.expect("host observation requested"),
+                    (!cpu).then(|| obs.device.usable_bytes(0)),
+                )
+            },
+            |err| matches!(err, UmapError::Memory(_)),
+            |err| err,
+        )?;
     }
     let mut peaks = plan.aligned_peaks(
         1,
@@ -900,6 +902,7 @@ pub(super) fn optimize_device_graph(
     ]);
     preflight(
         &head.device(),
+        cuscan_common::memory::Reclaim::Eager,
         LayoutAdmissionStage::BeforeCompactGraph,
         operation,
         h,
@@ -934,6 +937,7 @@ pub(super) fn optimize_device_graph(
         capacity,
         &additional,
         LayoutAdmissionStage::BeforeCsrUpload,
+        cuscan_common::memory::Reclaim::Eager,
     )
 }
 
@@ -1017,6 +1021,7 @@ pub(super) fn optimize_compact(
     features: usize,
     original_rows: usize,
     caller_buffers: &[LiveBuffer],
+    reclaim: cuscan_common::memory::Reclaim,
 ) -> Result<Tensor<2>> {
     let capacity = graph.indices.len();
     optimize_compact_inner(
@@ -1030,6 +1035,7 @@ pub(super) fn optimize_compact(
         capacity,
         caller_buffers,
         LayoutAdmissionStage::CompactInput,
+        reclaim,
     )
 }
 
@@ -1045,6 +1051,7 @@ fn optimize_compact_inner(
     capacity: usize,
     additional: &[LiveBuffer],
     stage: LayoutAdmissionStage,
+    reclaim: cuscan_common::memory::Reclaim,
 ) -> Result<Tensor<2>> {
     let epochs = params.epochs;
     if epochs == 0 {
@@ -1062,6 +1069,7 @@ fn optimize_compact_inner(
     let seed = params.seed;
     preflight(
         &head.device(),
+        reclaim,
         stage,
         operation,
         h,
@@ -1121,7 +1129,12 @@ fn optimize_compact_inner(
     let hard = config.negative_selection_range < n;
     let mut orders = ModernOrders::new(&template, h, n, shared && momentum && !hard, seed)?;
     let mut projection = if hard {
-        Some(ProjectionOrder::new(&template, h, n, d, shared, seed)?)
+        if reclaim == cuscan_common::memory::Reclaim::Lazy {
+            orders.fence()?;
+        }
+        Some(ProjectionOrder::new(
+            &template, h, n, d, shared, seed, reclaim,
+        )?)
     } else {
         None
     };
@@ -1373,6 +1386,10 @@ fn optimize_compact_inner(
             projection.refresh(&head_raw, &fixed_tail_raw)?;
             projection_ready = true;
         }
+    }
+    if reclaim == cuscan_common::memory::Reclaim::Lazy {
+        // Leave the producer stream idle before the driver's next observation.
+        orders.fence()?;
     }
     Ok(Tensor::from_dispatch(current_head))
 }
@@ -2005,5 +2022,99 @@ mod allocation_tests {
         assert_eq!(physical, 7 * (48usize * 4).next_multiple_of(row_align));
         assert!(physical > 7 * 48 * 4);
         assert!(matrix_allocation_bytes(&device, usize::MAX / 192, 48, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod preflight_admission_tests {
+    use super::super::modern_negatives::admission_tests::{outcomes, script};
+    use super::*;
+    use cuscan_common::memory::{HostRead, MemoryBudget, MemoryObservation, Reclaim};
+
+    const STAGE: &str = "modern preflight";
+    const AMPLE: u64 = 1 << 40;
+
+    /// Host headroom `host_usable`. The CPU admission compares it against the future peaks alone.
+    fn observation(host_usable: u64) -> MemoryObservation {
+        MemoryObservation {
+            device: MemoryBudget {
+                total_bytes: AMPLE,
+                free_bytes: AMPLE / 2,
+                limit_bytes: None,
+            },
+            host_usable: Some(host_usable),
+        }
+    }
+
+    /// Coarse-level preflight on the CPU device, the only device tests can reach here.
+    fn preflight_small(reclaim: Reclaim) -> Result<()> {
+        let device = Device::new(burn::backend::DispatchDevice::Cube(
+            burn_cubecl::CubeDevice::Cpu(Default::default()),
+        ));
+        let config = UMAPConfig {
+            optimizer: Optimizer::Adam,
+            ..Default::default()
+        };
+        preflight(
+            &device,
+            reclaim,
+            LayoutAdmissionStage::BeforeCompactGraph,
+            LayoutOperation::Fit,
+            64,
+            64,
+            2,
+            2,
+            64,
+            256,
+            256,
+            &config,
+            &[],
+            None,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn preflight_accepts_on_first_observation() {
+        let requests = script(vec![Ok(observation(AMPLE))]);
+        assert!(preflight_small(Reclaim::Lazy).is_ok());
+        assert_eq!(*requests.borrow(), [(false, HostRead::Read)]);
+        assert_eq!(outcomes(), [(STAGE, 0, true)]);
+    }
+
+    #[test]
+    fn preflight_rejects_then_accepts_after_one_reclaim() {
+        let requests = script(vec![Ok(observation(0)), Ok(observation(AMPLE))]);
+        assert!(preflight_small(Reclaim::Lazy).is_ok());
+        assert_eq!(
+            *requests.borrow(),
+            [(false, HostRead::Read), (true, HostRead::Read)]
+        );
+        assert_eq!(outcomes(), [(STAGE, 1, true)]);
+    }
+
+    #[test]
+    fn preflight_rejects_twice_without_third_observation() {
+        let requests = script(vec![Ok(observation(0)), Ok(observation(0))]);
+        assert!(matches!(
+            preflight_small(Reclaim::Lazy),
+            Err(UmapError::Memory(_))
+        ));
+        assert_eq!(
+            *requests.borrow(),
+            [(false, HostRead::Read), (true, HostRead::Read)]
+        );
+        assert_eq!(outcomes(), [(STAGE, 1, false)]);
+    }
+
+    #[test]
+    fn preflight_eager_rejection_is_observed_once() {
+        let requests = script(vec![Ok(observation(0))]);
+        assert!(matches!(
+            preflight_small(Reclaim::Eager),
+            Err(UmapError::Memory(_))
+        ));
+        assert_eq!(*requests.borrow(), [(true, HostRead::Read)]);
+        assert_eq!(outcomes(), [(STAGE, 0, false)]);
     }
 }

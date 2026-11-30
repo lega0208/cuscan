@@ -2,6 +2,7 @@
 //! All mutable buffers are reused only after the preceding epoch has completed.
 use burn::tensor::{DType, Shape};
 use burn_cubecl::tensor::CubeTensor;
+use cubecl::client::Client;
 use cuscan_common::radix::{
     RadixDeviceLimits, RadixSortConfig, RadixSortError, RadixSortWorkspace,
 };
@@ -17,6 +18,8 @@ use crate::kernels::{
 #[cfg(test)]
 thread_local! {
     pub(super) static PROJECTION_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test-only allocation limit for projection planning; see `plan_projection`.
+    pub(super) static PROJECTION_PAGE_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,6 +220,30 @@ fn normalize_direction(values: &mut [f32], squared_norm: f64) {
     }
 }
 
+enum ProjectionAdmission {
+    Plan(RadixSortError),
+    Budget(RadixSortError),
+}
+
+/// `radix_sort_plan` for this client. CPU clients report total memory as their allocation limit,
+/// so tests cap it here; no capped client is constructible through the runtime.
+fn plan_projection(
+    client: &Client,
+    rows: usize,
+    config: RadixSortConfig,
+) -> std::result::Result<cuscan_common::radix::RadixSortPlan, RadixSortError> {
+    let limits = RadixDeviceLimits::from_client(client);
+    #[cfg(test)]
+    let limits = match PROJECTION_PAGE_LIMIT.with(|limit| limit.get()) {
+        Some(page) => RadixDeviceLimits {
+            max_allocation_bytes: page,
+            ..limits
+        },
+        None => limits,
+    };
+    cuscan_common::radix::radix_sort_plan_for_limits(rows, config, limits)
+}
+
 pub(super) struct ProjectionOrder {
     direction: ModernUpload,
     direction_values: Vec<f32>,
@@ -238,6 +265,7 @@ impl ProjectionOrder {
         d: usize,
         shared: bool,
         seed: u64,
+        reclaim: cuscan_common::memory::Reclaim,
     ) -> Result<Self> {
         let direction = ModernUpload::new(template, d, DType::F32)?;
         let reference_projection = allocate(template, n, DType::F32, 4)?;
@@ -251,8 +279,25 @@ impl ProjectionOrder {
             RadixSortConfig::conservative(RadixDeviceLimits::from_client(&template.client).path);
         let device =
             burn::tensor::Device::new(burn::backend::DispatchDevice::Cube(template.device.clone()));
-        let budget = cuscan_common::resolve_memory_budget(&device, None)
-            .map_err(super::backend_choice::map_backend_error)?;
+        let budget = super::memory_admission::admit(
+            &device,
+            "recursive projection order",
+            reclaim,
+            cuscan_common::memory::HostRead::Skip,
+            |obs| {
+                let plan = plan_projection(&template.client, n, config)
+                    .map_err(ProjectionAdmission::Plan)?;
+                plan.check_budget(&obs.device, 0)
+                    .map_err(ProjectionAdmission::Budget)?;
+                Ok(obs.device)
+            },
+            |err| matches!(err, ProjectionAdmission::Budget(_)),
+            |err| match err {
+                ProjectionAdmission::Plan(err) | ProjectionAdmission::Budget(err) => {
+                    radix_error(err)
+                }
+            },
+        )?;
         let workspace = RadixSortWorkspace::with_budget(&template.client, n, config, &budget, 0)
             .map_err(radix_error)?;
         #[cfg(test)]
@@ -534,5 +579,153 @@ mod tests {
         let mut direction = [3.0, 4.0];
         normalize_direction(&mut direction, 25.0);
         assert_eq!(direction, [0.6, 0.8]);
+    }
+}
+
+/// Scripted `memory_admission` observations for admission tests. Each test runs on its own
+/// thread, so the script and outcome log never leak between tests.
+#[cfg(test)]
+pub(super) mod admission_tests {
+    use super::*;
+    use crate::standard_umap::memory_admission::{OBSERVER, OUTCOMES};
+    use burn::backend::DispatchDevice;
+    use burn_cubecl::CubeDevice;
+    use cuscan_common::{
+        BackendError,
+        memory::{HostRead, MemoryBudget, MemoryObservation, Reclaim},
+    };
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    pub(in crate::standard_umap) type Requests = Rc<RefCell<Vec<(bool, HostRead)>>>;
+    const STAGE: &str = "recursive projection order";
+    const AMPLE: u64 = 1 << 36;
+
+    /// Device budget with `free_bytes` free and no host read.
+    fn budget(free_bytes: u64) -> MemoryObservation {
+        MemoryObservation {
+            device: MemoryBudget {
+                total_bytes: 1 << 40,
+                free_bytes,
+                limit_bytes: None,
+            },
+            host_usable: None,
+        }
+    }
+
+    /// Serves `observations` in order to every admission on this thread and returns the
+    /// `(reclaim, host)` of each request. An unscripted request panics.
+    pub(in crate::standard_umap) fn script(
+        observations: Vec<std::result::Result<MemoryObservation, BackendError>>,
+    ) -> Requests {
+        let requests = Requests::default();
+        let log = requests.clone();
+        let mut queue = VecDeque::from(observations);
+        OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(
+                move |_: &burn::tensor::Device, _: &'static str, reclaim: bool, host: HostRead| {
+                    log.borrow_mut().push((reclaim, host));
+                    Some(queue.pop_front().expect("unscripted observation"))
+                },
+            ));
+        });
+        OUTCOMES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        requests
+    }
+
+    /// `(stage, lazy_reclaims, ok)` for each admission since the last `script`.
+    pub(in crate::standard_umap) fn outcomes() -> Vec<(&'static str, u8, bool)> {
+        OUTCOMES.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+    }
+
+    fn template() -> CubeTensor {
+        let device =
+            burn::tensor::Device::new(DispatchDevice::Cube(CubeDevice::Cpu(Default::default())));
+        let DispatchDevice::Cube(cube) = device.as_dispatch();
+        let client = cube.client();
+        CubeTensor::new_contiguous(
+            client.clone(),
+            cube.clone(),
+            Shape::new([1]),
+            client.empty(4),
+            DType::F32,
+        )
+    }
+
+    fn new_projection(reclaim: Reclaim) -> Result<ProjectionOrder> {
+        ProjectionOrder::new(&template(), 8, 8, 2, false, 7, reclaim)
+    }
+
+    #[test]
+    fn projection_accepts_on_first_observation() {
+        let requests = script(vec![Ok(budget(AMPLE))]);
+        assert!(new_projection(Reclaim::Lazy).is_ok());
+        assert_eq!(*requests.borrow(), [(false, HostRead::Skip)]);
+        assert_eq!(outcomes(), [(STAGE, 0, true)]);
+    }
+
+    #[test]
+    fn projection_rejects_then_accepts_after_one_reclaim() {
+        let requests = script(vec![Ok(budget(0)), Ok(budget(AMPLE))]);
+        assert!(new_projection(Reclaim::Lazy).is_ok());
+        assert_eq!(
+            *requests.borrow(),
+            [(false, HostRead::Skip), (true, HostRead::Skip)]
+        );
+        assert_eq!(outcomes(), [(STAGE, 1, true)]);
+    }
+
+    #[test]
+    fn projection_rejects_twice_without_third_observation() {
+        let requests = script(vec![Ok(budget(0)), Ok(budget(0))]);
+        assert!(matches!(
+            new_projection(Reclaim::Lazy),
+            Err(UmapError::Memory(_))
+        ));
+        assert_eq!(
+            *requests.borrow(),
+            [(false, HostRead::Skip), (true, HostRead::Skip)]
+        );
+        assert_eq!(outcomes(), [(STAGE, 1, false)]);
+    }
+
+    #[test]
+    fn projection_eager_rejection_is_observed_once() {
+        let requests = script(vec![Ok(budget(0))]);
+        assert!(matches!(
+            new_projection(Reclaim::Eager),
+            Err(UmapError::Memory(_))
+        ));
+        assert_eq!(*requests.borrow(), [(true, HostRead::Skip)]);
+        assert_eq!(outcomes(), [(STAGE, 0, false)]);
+    }
+
+    /// Budget 0 would be rejected and retried under Lazy, so one observation shows that the
+    /// page-limit plan error is checked first and never retried, under both policies.
+    #[test]
+    fn projection_page_limit_plan_error_precedes_budget_and_is_not_retried() {
+        PROJECTION_PAGE_LIMIT.with(|limit| limit.set(Some(1)));
+        for reclaim in [Reclaim::Eager, Reclaim::Lazy] {
+            let requests = script(vec![Ok(budget(0))]);
+            assert!(matches!(new_projection(reclaim), Err(UmapError::Memory(_))));
+            assert_eq!(requests.borrow().len(), 1, "{reclaim:?}");
+            assert_eq!(outcomes(), [(STAGE, 0, false)]);
+        }
+        PROJECTION_PAGE_LIMIT.with(|limit| limit.set(None));
+    }
+
+    /// An observation failure is returned before planning, so the page-limit error never surfaces.
+    #[test]
+    fn projection_observation_failure_precedes_planning() {
+        PROJECTION_PAGE_LIMIT.with(|limit| limit.set(Some(1)));
+        for reclaim in [Reclaim::Eager, Reclaim::Lazy] {
+            let requests = script(vec![Err(BackendError::Unavailable("boom".into()))]);
+            assert!(matches!(
+                new_projection(reclaim),
+                Err(UmapError::BackendUnavailable(_))
+            ));
+            assert_eq!(requests.borrow().len(), 1, "{reclaim:?}");
+            assert_eq!(outcomes(), [(STAGE, 0, false)]);
+        }
+        PROJECTION_PAGE_LIMIT.with(|limit| limit.set(None));
     }
 }

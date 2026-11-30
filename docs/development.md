@@ -547,6 +547,9 @@ separate host/device memory on CUDA. Already-owned storage is not charged again.
 Search and spectral construction retain individual allocation checks; their
 mutually exclusive conservative bounds are not summed into a whole-fit budget.
 Availability checks are snapshots, not memory reservations or whole-fit OOM guarantees.
+Recursive coarse-layout admissions observe available memory without reclaiming
+first and reclaim idle device pages only after an admission rejection. Main
+layout, transform and ANN admissions continue to reclaim before checking.
 
 Modern coordinate kernels honor physical tensor strides, including CUDA's
 pitched rows. Their logical component count does not include row padding.

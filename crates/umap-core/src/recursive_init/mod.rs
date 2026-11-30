@@ -3,12 +3,48 @@
 mod geometry;
 pub mod graph;
 #[cfg(test)]
+mod host_bits;
+#[cfg(test)]
 mod oracle_tests;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{RecursiveInitConfig, Result, UmapError};
 use graph::HostCsr;
+
+/// Borrowed feature rows. Neither form is copied; `Nested` is the caller's row list and `Flat` is
+/// row-major values with a fixed width.
+#[derive(Clone, Copy)]
+pub enum FeatureRows<'a> {
+    Nested(&'a [Vec<f32>]),
+    Flat { values: &'a [f32], features: usize },
+}
+
+impl<'a> FeatureRows<'a> {
+    /// Row count. For `Flat` this is `len / features`, or zero when `features` is zero.
+    pub fn rows(self) -> usize {
+        match self {
+            Self::Nested(rows) => rows.len(),
+            Self::Flat { values, features } => values.len().checked_div(features).unwrap_or(0),
+        }
+    }
+
+    /// Feature width: the first row's length for `Nested` (zero when empty), else `features`.
+    pub fn features(self) -> usize {
+        match self {
+            Self::Nested(rows) => rows.first().map_or(0, Vec::len),
+            Self::Flat { features, .. } => features,
+        }
+    }
+
+    /// Row `i`. Callers index only rows that `anchor_reference` has validated.
+    pub fn row(self, i: usize) -> &'a [f32] {
+        match self {
+            Self::Nested(rows) => rows[i].as_slice(),
+            Self::Flat { values, features } => &values[i * features..(i + 1) * features],
+        }
+    }
+}
 
 macro_rules! stage {
     ($name:literal, $graph:expr, $depth:expr, $work:expr) => {{
@@ -44,12 +80,13 @@ pub fn finish(
     )
 }
 
-/// Run the host recursion; the caller owns device placement for coarse layouts.
+/// Run the host recursion; the caller owns device placement for coarse layouts. `data` must have
+/// exactly `graph.n` rows of `features()` values each, or the anchor stage returns
+/// `InvalidInput("invalid recursive anchor shape")`.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     graph: &HostCsr,
-    data: &[f32],
-    features: usize,
+    data: FeatureRows<'_>,
     dimensions: usize,
     curve: (f32, f32),
     config: &RecursiveInitConfig,
@@ -62,7 +99,7 @@ pub fn run(
     let params = LevelParams::first(graph.n, curve.0, curve.1, config)?;
     let anchor_bytes = geometry::anchor_allocation_bytes(
         graph.n,
-        features,
+        data.features(),
         dimensions,
         config.anchor_sample_size,
     )?;
@@ -94,7 +131,6 @@ pub fn run(
         geometry::anchor_reference(
             data,
             graph.n,
-            features,
             dimensions,
             config.anchor_sample_size,
             &mut rng,
@@ -246,17 +282,7 @@ fn descend(
     )?;
     drop(counts);
     drop(summed);
-    let transition = geometry_bytes(
-        coarse_edges,
-        2,
-        size_of::<(usize, usize)>() + size_of::<usize>() + 2 * size_of::<f32>(),
-    )?
-    .checked_add(geometry_bytes(
-        part_offsets,
-        1,
-        size_of::<usize>() + size_of::<f64>(),
-    )?)
-    .ok_or(UmapError::Overflow("recursive transition"))?;
+    let transition = transition_allocation_bytes(parts, coarse_edges)?;
     admit("recursive transition", transition)?;
     let coarse_graph = stage!(
         "recursive_transition",
@@ -322,7 +348,7 @@ fn descend(
     drop(coarse_graph);
     admit(
         "recursive prolongation",
-        geometry_bytes(graph.n, anchor.dimensions, 12)?,
+        geometry::prolongation_allocation_bytes(graph.n, anchor.dimensions)?,
     )?;
     let mut result = stage!(
         "recursive_prolongation",
@@ -330,9 +356,14 @@ fn descend(
         depth,
         geometry::prolongate(graph, &labels, &coarse, anchor.dimensions)
     )?;
+    let sampled = anchor.mask.iter().filter(|&&x| x).count();
     admit(
         "recursive Procrustes",
-        geometry::procrustes_allocation_bytes(anchor.dimensions)?,
+        geometry::procrustes_allocation_bytes(
+            anchor.dimensions,
+            sampled,
+            rayon::current_num_threads(),
+        )?,
     )?;
     stage!(
         "recursive_procrustes",
@@ -362,6 +393,24 @@ fn base_allocation_bytes(rows: usize, dimensions: usize) -> Result<usize> {
         .checked_add(geometry_bytes(1, rows, 8)?)
         .and_then(|bytes| bytes.checked_add(dimensions.checked_mul(8)?))
         .ok_or(UmapError::Overflow("recursive base allocation"))
+}
+
+// Peak live host bytes of `graph::transition_graph`, excluding the caller-owned summed graph.
+// Row buffers and the output CSR coexist during concatenation, so their sizes are summed.
+fn transition_allocation_bytes(parts: usize, edges: usize) -> Result<usize> {
+    let offsets = parts
+        .checked_add(1)
+        .ok_or(UmapError::Overflow("recursive transition"))?;
+    [
+        geometry_bytes(parts, 1, size_of::<f64>())?,
+        geometry_bytes(parts, 1, size_of::<Vec<(usize, f32)>>())?,
+        geometry_bytes(edges, 1, size_of::<(usize, f32)>())?,
+        geometry_bytes(offsets, 1, size_of::<usize>())?,
+        geometry_bytes(edges, 1, size_of::<usize>() + size_of::<f32>())?,
+    ]
+    .into_iter()
+    .try_fold(0usize, |sum, bytes| sum.checked_add(bytes))
+    .ok_or(UmapError::Overflow("recursive transition"))
 }
 
 // Bounds the existing level-one host estimates, including their live owners.
@@ -418,17 +467,7 @@ fn level_one_bound(graph: &HostCsr, dimensions: usize, parts: usize) -> Result<u
             size_of::<usize>() + size_of::<f64>(),
         )?)
         .ok_or(UmapError::Overflow("recursive upfront summed graph"))?;
-    let transition = geometry_bytes(
-        edges,
-        2,
-        size_of::<(usize, usize)>() + size_of::<usize>() + 2 * size_of::<f32>(),
-    )?
-    .checked_add(geometry_bytes(
-        offsets,
-        1,
-        size_of::<usize>() + size_of::<f64>(),
-    )?)
-    .ok_or(UmapError::Overflow("recursive upfront transition"))?;
+    let transition = transition_allocation_bytes(parts, edges)?;
     let coarse_graph = geometry_bytes(offsets, 1, size_of::<usize>())?
         .checked_add(geometry_bytes(
             edges,
@@ -567,8 +606,10 @@ mod tests {
         let mut stages = Vec::new();
         let result = run(
             &graph,
-            &[1.0, 2.0],
-            1,
+            FeatureRows::Flat {
+                values: &[1.0, 2.0],
+                features: 1,
+            },
             2,
             (1.0, 1.0),
             &Default::default(),
@@ -611,8 +652,10 @@ mod tests {
             let mut calls = 0;
             let result = run(
                 &graph,
-                &[],
-                1,
+                FeatureRows::Flat {
+                    values: &[],
+                    features: 1,
+                },
                 2,
                 (1.0, 1.0),
                 &config,
@@ -646,8 +689,10 @@ mod tests {
             let mut stages = Vec::new();
             let result = run(
                 &graph,
-                &[1.0, 2.0, 3.0, 4.0],
-                1,
+                FeatureRows::Flat {
+                    values: &[1.0, 2.0, 3.0, 4.0],
+                    features: 1,
+                },
                 2,
                 (1.0, 1.0),
                 &config,

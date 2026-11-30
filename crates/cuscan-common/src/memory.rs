@@ -55,16 +55,119 @@ pub fn resolve_memory_budget(
     device: &Device,
     limit_bytes: Option<u64>,
 ) -> Result<MemoryBudget, BackendError> {
+    let observation = observe(device, true, HostRead::Skip)?;
+    Ok(MemoryBudget {
+        limit_bytes,
+        ..observation.device
+    })
+}
+
+/// Whether a site compares against host headroom. HEAD reads it only at
+/// `admit_recursive_layout` and preflight on CUDA; device-only sites must not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRead {
+    Skip,
+    Read,
+}
+
+/// Reclaim policy for one admission. `Eager` reclaims before observing (HEAD). `Lazy` observes
+/// without reclaiming and reclaims only after a rejection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reclaim {
+    Eager,
+    Lazy,
+}
+
+/// One admission observation. `host_usable` is `Some` only for `HostRead::Read`: host headroom
+/// on CUDA, `device.usable_bytes(0)` on CPU (one shared budget).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryObservation {
+    pub device: MemoryBudget,
+    pub host_usable: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct AdmitOutcome<T, E> {
+    /// Outer `Err`: an attempted observation (cleanup, sync, free query, host read) failed.
+    pub result: Result<Result<T, E>, BackendError>,
+    /// Lazy retries that attempted a reclaim, including one whose observation failed.
+    /// Eager's unconditional reclaim is not counted here.
+    pub lazy_reclaims: u8,
+}
+
+/// Pure decision core for one admission. `observe(reclaim)` performs one observation.
+///
+/// Eager: `observe(true)`, then one check (HEAD behavior).
+/// Lazy: `observe(false)`, then one check. Only if `is_rejection` holds for that check's error,
+/// `observe(true)` and one more check. Non-rejection check errors and observation errors are
+/// returned without a retry.
+pub fn admit_with<T, E>(
+    reclaim: Reclaim,
+    mut observe: impl FnMut(bool) -> Result<MemoryObservation, BackendError>,
+    mut check: impl FnMut(&MemoryObservation) -> Result<T, E>,
+    is_rejection: impl Fn(&E) -> bool,
+) -> AdmitOutcome<T, E> {
+    match reclaim {
+        Reclaim::Eager => AdmitOutcome {
+            result: observe(true).map(|obs| check(&obs)),
+            lazy_reclaims: 0,
+        },
+        Reclaim::Lazy => {
+            let first = match observe(false) {
+                Ok(obs) => obs,
+                Err(error) => {
+                    return AdmitOutcome {
+                        result: Err(error),
+                        lazy_reclaims: 0,
+                    };
+                }
+            };
+            match check(&first) {
+                Err(error) if is_rejection(&error) => {}
+                verdict => {
+                    return AdmitOutcome {
+                        result: Ok(verdict),
+                        lazy_reclaims: 0,
+                    };
+                }
+            }
+            // Rejected on the uncleaned observation: reclaim idle pages and decide again.
+            AdmitOutcome {
+                result: observe(true).map(|obs| check(&obs)),
+                lazy_reclaims: 1,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts host-headroom reads made by `observe`, for the `HostRead` tests.
+    static HOST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Device observer for `admit_with`.
+///
+/// `reclaim` runs `memory_cleanup` first. `sync` and the free query always run, in HEAD's order,
+/// and host headroom is read last, only for `HostRead::Read`. The returned
+/// `device.limit_bytes` is `None`; callers apply their own limit.
+pub fn observe(
+    device: &Device,
+    reclaim: bool,
+    host: HostRead,
+) -> Result<MemoryObservation, BackendError> {
     let DispatchDevice::Cube(cube) = device.as_dispatch();
     let client = cube.client();
-    // Dropped dedicated buffers may remain cached until another allocation.
-    // Reclaim only idle pages before observing free memory, otherwise a second
-    // fit can reject a plan solely because the previous fit's cache is retained.
-    client.memory_cleanup().map_err(|error| {
-        BackendError::Unavailable(format!(
-            "memory availability cleanup failed for {cube:?}: {error:?}"
-        ))
-    })?;
+    if reclaim {
+        // Dropped dedicated buffers may remain cached until another allocation.
+        // Reclaim only idle pages before observing free memory, otherwise a second
+        // fit can reject a plan solely because the previous fit's cache is retained.
+        client.memory_cleanup().map_err(|error| {
+            BackendError::Unavailable(format!(
+                "memory availability cleanup failed for {cube:?}: {error:?}"
+            ))
+        })?;
+    }
     cubecl::future::block_on(client.sync()).map_err(|error| {
         BackendError::Unavailable(format!(
             "memory availability synchronization failed for {cube:?}: {error:?}"
@@ -84,10 +187,25 @@ pub fn resolve_memory_budget(
     let total_bytes = client.properties().memory.max_memory().ok_or_else(|| {
         BackendError::Unavailable(format!("device total memory unavailable: {cube:?}"))
     })?;
-    Ok(MemoryBudget {
+    let budget = MemoryBudget {
         total_bytes,
         free_bytes,
-        limit_bytes,
+        limit_bytes: None,
+    };
+    let host_usable = match host {
+        HostRead::Skip => None,
+        HostRead::Read => {
+            #[cfg(test)]
+            HOST_READS.with(|reads| reads.set(reads.get() + 1));
+            Some(match cube {
+                cubecl::Device::Cpu(_) => budget.usable_bytes(0),
+                _ => host_usable_memory()?,
+            })
+        }
+    };
+    Ok(MemoryObservation {
+        device: budget,
+        host_usable,
     })
 }
 
@@ -503,5 +621,139 @@ mod tests {
         fs::write(&f.group, "malformed").unwrap();
         assert!(f.available().unwrap_err().to_string().contains("cgroup"));
         let _ = &f.dir;
+    }
+}
+
+#[cfg(test)]
+mod admit_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Probe {
+        Reject,
+        Other,
+    }
+
+    fn observed(free_bytes: u64) -> Result<MemoryObservation, BackendError> {
+        Ok(MemoryObservation {
+            device: MemoryBudget {
+                total_bytes: 1_000,
+                free_bytes,
+                limit_bytes: None,
+            },
+            host_usable: None,
+        })
+    }
+
+    fn boom() -> BackendError {
+        BackendError::Unavailable("boom".into())
+    }
+
+    /// Runs `admit_with` over scripted observations. The check accepts 100 or more free bytes,
+    /// rejects 1..=99 and fails with a non-rejection error at 0. Returns the outcome, the reclaim
+    /// flag of each requested observation, and the number of checks run.
+    fn run(
+        reclaim: Reclaim,
+        script: Vec<Result<MemoryObservation, BackendError>>,
+    ) -> (AdmitOutcome<u64, Probe>, Vec<bool>, usize) {
+        let mut script = VecDeque::from(script);
+        let mut requested = Vec::new();
+        let mut checks = 0;
+        let outcome = admit_with(
+            reclaim,
+            |flag| {
+                requested.push(flag);
+                script.pop_front().expect("unscripted observation")
+            },
+            |obs| {
+                checks += 1;
+                match obs.device.free_bytes {
+                    0 => Err(Probe::Other),
+                    1..=99 => Err(Probe::Reject),
+                    free => Ok(free),
+                }
+            },
+            |error: &Probe| *error == Probe::Reject,
+        );
+        (outcome, requested, checks)
+    }
+
+    #[test]
+    fn lazy_accepts_on_first_observation() {
+        let (outcome, requested, checks) = run(Reclaim::Lazy, vec![observed(500)]);
+        assert_eq!(outcome.result, Ok(Ok(500)));
+        assert_eq!(outcome.lazy_reclaims, 0);
+        assert_eq!(requested, [false]);
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn lazy_rejects_then_accepts_after_one_reclaim() {
+        let (outcome, requested, checks) = run(Reclaim::Lazy, vec![observed(50), observed(500)]);
+        assert_eq!(outcome.result, Ok(Ok(500)));
+        assert_eq!(outcome.lazy_reclaims, 1);
+        assert_eq!(requested, [false, true]);
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn lazy_rejects_twice_returns_second_rejection_without_third_observation() {
+        let (outcome, requested, checks) = run(Reclaim::Lazy, vec![observed(50), observed(60)]);
+        assert_eq!(outcome.result, Ok(Err(Probe::Reject)));
+        assert_eq!(outcome.lazy_reclaims, 1);
+        assert_eq!(requested, [false, true]);
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn lazy_non_rejection_check_error_is_not_retried() {
+        let (outcome, requested, checks) = run(Reclaim::Lazy, vec![observed(0)]);
+        assert_eq!(outcome.result, Ok(Err(Probe::Other)));
+        assert_eq!(outcome.lazy_reclaims, 0);
+        assert_eq!(requested, [false]);
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn observation_errors_are_returned_without_running_check() {
+        let (first, requested, checks) = run(Reclaim::Lazy, vec![Err(boom())]);
+        assert_eq!(first.result, Err(boom()));
+        assert_eq!(first.lazy_reclaims, 0);
+        assert_eq!(requested, [false]);
+        assert_eq!(checks, 0);
+
+        let (retry, requested, checks) = run(Reclaim::Lazy, vec![observed(50), Err(boom())]);
+        assert_eq!(retry.result, Err(boom()));
+        assert_eq!(retry.lazy_reclaims, 1);
+        assert_eq!(requested, [false, true]);
+        assert_eq!(checks, 1);
+
+        let (eager, requested, checks) = run(Reclaim::Eager, vec![Err(boom())]);
+        assert_eq!(eager.result, Err(boom()));
+        assert_eq!(eager.lazy_reclaims, 0);
+        assert_eq!(requested, [true]);
+        assert_eq!(checks, 0);
+    }
+
+    #[test]
+    fn eager_observes_once_with_reclaim_and_never_retries() {
+        let (outcome, requested, checks) = run(Reclaim::Eager, vec![observed(50)]);
+        assert_eq!(outcome.result, Ok(Err(Probe::Reject)));
+        assert_eq!(outcome.lazy_reclaims, 0);
+        assert_eq!(requested, [true]);
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn observe_cpu_host_read_is_gated_by_host_read() {
+        let device = crate::construct_cpu_device(burn::tensor::Device::cpu).unwrap();
+        HOST_READS.with(|reads| reads.set(0));
+        let skipped = observe(&device, true, HostRead::Skip).unwrap();
+        assert_eq!(skipped.host_usable, None);
+        assert_eq!(HOST_READS.with(|reads| reads.get()), 0);
+        let read = observe(&device, false, HostRead::Read).unwrap();
+        assert_eq!(read.host_usable, Some(read.device.usable_bytes(0)));
+        assert_eq!(HOST_READS.with(|reads| reads.get()), 1);
     }
 }

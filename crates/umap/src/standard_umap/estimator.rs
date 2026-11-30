@@ -390,6 +390,7 @@ impl UMAP {
             }
             super::modern_runtime::preflight(
                 &device,
+                cuscan_common::memory::Reclaim::Eager,
                 super::modern_runtime::LayoutAdmissionStage::ConstructionBoundsOnly,
                 LayoutOperation::Fit,
                 n,
@@ -608,6 +609,7 @@ impl UMAP {
                     "recursive export",
                     csr_build.max(readback_peak),
                     0,
+                    cuscan_common::memory::Reclaim::Eager,
                 )?;
             }
             let host_heads = heads.to_data().try_to_vec::<i32>().map_err(|error| {
@@ -712,19 +714,6 @@ impl UMAP {
                 &init_tails,
                 &init_weights,
             )?;
-            let feature_bytes = n
-                .checked_mul(features)
-                .and_then(|count| count.checked_mul(size_of::<f32>()))
-                .ok_or(UmapError::Overflow("recursive features"))?;
-            admit_recursive_layout(&device, "recursive features", feature_bytes, 0)?;
-            let mut feature_values = Vec::new();
-            feature_values
-                .try_reserve_exact(
-                    n.checked_mul(features)
-                        .ok_or(UmapError::Overflow("recursive features"))?,
-                )
-                .map_err(|error| UmapError::Memory(error.to_string()))?;
-            feature_values.extend(data.iter().flatten().copied());
             let size = super::modern_runtime::allocation_bytes;
             let matrix = |rows, columns| {
                 super::modern_runtime::matrix_allocation_bytes(&device, rows, columns, 4)
@@ -813,15 +802,13 @@ impl UMAP {
             }
             let mut values = recursive_driver(
                 &graph,
-                &feature_values,
-                features,
+                recursive_init::FeatureRows::Nested(data),
                 (a, b),
                 &self.config,
                 seed,
                 &device,
                 &retained,
             )?;
-            drop(feature_values);
             let scratch = if self.config.init_rescale == InitRescale::GraphEdge {
                 init_heads.len().checked_mul(size_of::<(usize, f64, f64)>())
             } else {
@@ -844,6 +831,7 @@ impl UMAP {
                 "recursive finish",
                 scratch.max(upload),
                 device_upload,
+                cuscan_common::memory::Reclaim::Eager,
             )?;
             recursive_init::finish(
                 &mut values,
@@ -886,7 +874,13 @@ impl UMAP {
                     3,
                     size_of::<i64>(),
                 )?;
-                admit_recursive_layout(&device, "recursive optimizer RNG", host, device_bytes)?;
+                admit_recursive_layout(
+                    &device,
+                    "recursive optimizer RNG",
+                    host,
+                    device_bytes,
+                    cuscan_common::memory::Reclaim::Eager,
+                )?;
             }
             Some(optimizer_rng_from_first_coordinates(
                 flat.chunks_exact(n_components).map(|row| row[0]),
@@ -943,6 +937,7 @@ impl UMAP {
                     "recursive main compact",
                     recursive_compact_bytes(n, graph.indices.len())?,
                     0,
+                    cuscan_common::memory::Reclaim::Eager,
                 )?;
                 let compact = compact_graph_from_csr(
                     &graph,
@@ -959,6 +954,7 @@ impl UMAP {
                     features,
                     original_n,
                     &modern_buffers,
+                    cuscan_common::memory::Reclaim::Eager,
                 )?
             }
         } else {
@@ -1870,6 +1866,7 @@ impl FittedUMAP {
             }
             super::modern_runtime::preflight(
                 &device,
+                cuscan_common::memory::Reclaim::Eager,
                 super::modern_runtime::LayoutAdmissionStage::ConstructionBoundsOnly,
                 LayoutOperation::Transform,
                 q,
@@ -2490,23 +2487,33 @@ pub fn profile_recursive_driver(
 ) -> Result<Vec<f32>> {
     let config = UMAPConfig::default();
     let curve = fit_curve(config.min_dist, config.spread)?;
+    let input = [LiveBuffer {
+        name: "profile feature input",
+        space: BufferSpace::Host,
+        lifetime: BufferLifetime::Both,
+        bytes: data
+            .len()
+            .checked_mul(size_of::<f32>())
+            .ok_or(UmapError::Overflow("profile feature input"))?,
+    }];
     recursive_driver(
         graph,
-        data,
-        features,
+        umap_core::recursive_init::FeatureRows::Flat {
+            values: data,
+            features,
+        },
         curve,
         &config,
         seed,
         &selected_device(backend)?.0,
-        &[],
+        &input,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn recursive_driver(
     graph: &umap_core::recursive_init::graph::HostCsr,
-    data: &[f32],
-    features: usize,
+    data: umap_core::recursive_init::FeatureRows<'_>,
     curve: (f32, f32),
     config: &UMAPConfig,
     seed: u64,
@@ -2518,15 +2525,23 @@ fn recursive_driver(
         recursive_init,
     };
     let d = config.n_components;
+    let features = data.features();
     recursive_init::run(
         graph,
         data,
-        features,
         d,
         curve,
         &config.recursive_init,
         seed,
-        |stage, bytes| admit_recursive_layout(device, stage, bytes, 0),
+        |stage, bytes| {
+            admit_recursive_layout(
+                device,
+                stage,
+                bytes,
+                0,
+                cuscan_common::memory::Reclaim::Lazy,
+            )
+        },
         |coarse, values, level, level_seed, recursive_owners| {
             let params = ModernLayoutParams::recursive_level(level, coarse.n, level_seed);
             let host_bytes = recursive_compact_bytes(coarse.n, coarse.indices.len())?;
@@ -2537,6 +2552,7 @@ fn recursive_driver(
                 "recursive coarse layout",
                 host_bytes,
                 coordinate_bytes,
+                cuscan_common::memory::Reclaim::Lazy,
             )?;
             let compact = compact_graph_from_csr(coarse, level.epochs as usize, 1.0)?;
             let coords = Tensor::<2>::from_data(TensorData::new(values, [coarse.n, d]), device);
@@ -2545,20 +2561,11 @@ fn recursive_driver(
                 .try_reserve_exact(
                     retained
                         .len()
-                        .checked_add(2)
+                        .checked_add(1)
                         .ok_or(UmapError::Overflow("recursive owner table"))?,
                 )
                 .map_err(|error| UmapError::Memory(error.to_string()))?;
             caller.extend_from_slice(retained);
-            caller.push(LiveBuffer {
-                name: "recursive feature input",
-                space: BufferSpace::Host,
-                lifetime: BufferLifetime::Both,
-                bytes: data
-                    .len()
-                    .checked_mul(size_of::<f32>())
-                    .ok_or(UmapError::Overflow("recursive feature input"))?,
-            });
             caller.push(LiveBuffer {
                 name: "recursive level owners",
                 space: BufferSpace::Host,
@@ -2574,13 +2581,20 @@ fn recursive_driver(
                 features,
                 coarse.n,
                 &caller,
+                cuscan_common::memory::Reclaim::Lazy,
             )?;
             let readback_bytes = coarse
                 .n
                 .checked_mul(d)
                 .and_then(|count| count.checked_mul(2 * size_of::<f32>()))
                 .ok_or(UmapError::Overflow("recursive layout readback"))?;
-            admit_recursive_layout(device, "recursive layout readback", readback_bytes, 0)?;
+            admit_recursive_layout(
+                device,
+                "recursive layout readback",
+                readback_bytes,
+                0,
+                cuscan_common::memory::Reclaim::Lazy,
+            )?;
             optimized.to_data().try_to_vec::<f32>().map_err(|error| {
                 UmapError::Numerical(format!("recursive layout readback: {error}"))
             })
@@ -2619,6 +2633,7 @@ fn admit_recursive_layout(
     stage: &'static str,
     host_bytes: usize,
     device_bytes: usize,
+    reclaim: cuscan_common::memory::Reclaim,
 ) -> Result<()> {
     super::modern_runtime::check_injected_name(stage)?;
     #[cfg(test)]
@@ -2627,42 +2642,45 @@ fn admit_recursive_layout(
             log.push((stage, host_bytes, device_bytes));
         }
     });
-    let map_error = super::backend_choice::map_backend_error;
     let cpu = *device == Device::cpu();
     #[cfg(test)]
     let budget = RECURSIVE_BUDGET
         .with(|slot| slot.get())
         .filter(|(name, _, _)| *name == stage)
         .map(|(_, host, headroom)| (host, headroom));
-    #[cfg(not(test))]
-    let budget: Option<(u64, u64)> = None;
-    let (host_budget, device_budget) = if let Some((host, headroom)) = budget {
-        // CPU host and runtime memory share one budget.
-        (if cpu { headroom } else { host }, headroom)
-    } else {
-        let device_budget = cuscan_common::resolve_memory_budget(device, None)
-            .map_err(map_error)?
-            .usable_bytes(0);
-        let host_budget = if cpu {
-            device_budget
+    let check = |host_budget, device_budget| {
+        let host_needed = if cpu {
+            host_bytes
+                .checked_add(device_bytes)
+                .ok_or(UmapError::Overflow("recursive layout staging"))?
         } else {
-            cuscan_common::host_usable_memory().map_err(map_error)?
+            host_bytes
         };
-        (host_budget, device_budget)
+        if host_needed as u64 > host_budget || (!cpu && device_bytes as u64 > device_budget) {
+            return Err(UmapError::Capacity(
+                "recursive layout staging exceeds available memory".into(),
+            ));
+        }
+        Ok(())
     };
-    let host_needed = if cpu {
-        host_bytes
-            .checked_add(device_bytes)
-            .ok_or(UmapError::Overflow("recursive layout staging"))?
-    } else {
-        host_bytes
-    };
-    if host_needed as u64 > host_budget || (!cpu && device_bytes as u64 > device_budget) {
-        return Err(UmapError::Capacity(
-            "recursive layout staging exceeds available memory".into(),
-        ));
+    #[cfg(test)]
+    if let Some((host, headroom)) = budget {
+        return check(if cpu { headroom } else { host }, headroom);
     }
-    Ok(())
+    super::memory_admission::admit(
+        device,
+        stage,
+        reclaim,
+        cuscan_common::memory::HostRead::Read,
+        |obs| {
+            check(
+                obs.host_usable.expect("host observation requested"),
+                obs.device.usable_bytes(0),
+            )
+        },
+        |err| matches!(err, UmapError::Capacity(_)),
+        |err| err,
+    )
 }
 
 fn selected_device(
@@ -3162,7 +3180,13 @@ pub(super) fn map_ann_error(error: AnnError) -> UmapError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memory_admission::{AdmissionLog, OBSERVER, OUTCOMES};
     use super::*;
+    use cuscan_common::{
+        BackendError,
+        memory::{HostRead, MEMORY_RESERVE_BYTES, MemoryBudget, MemoryObservation, Reclaim},
+    };
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
     #[test]
     fn orchestration_rejects_injected_allocations_before_fit_and_transform() {
@@ -3342,7 +3366,6 @@ mod tests {
                 &data,
                 &[
                     "recursive export",
-                    "recursive features",
                     "recursive anchor",
                     "recursive labels",
                     "recursive outliers",
@@ -3550,7 +3573,18 @@ mod tests {
             let device = selected_device(backend).unwrap().0;
             let (embedding, log) = recorded(|| {
                 with_budget("recursive coarse layout", 0, 0, || {
-                    recursive_driver(&graph, &data, 1, (1.0, 1.0), &config, 11, &device, &[])
+                    recursive_driver(
+                        &graph,
+                        umap_core::recursive_init::FeatureRows::Flat {
+                            values: &data,
+                            features: 1,
+                        },
+                        (1.0, 1.0),
+                        &config,
+                        11,
+                        &device,
+                        &[],
+                    )
                 })
             });
             let embedding = embedding.unwrap();
@@ -3561,6 +3595,332 @@ mod tests {
             assert!(!names.contains(&"recursive layout readback"), "{names:?}");
             assert_eq!(embedding.len(), 4 * config.n_components);
             assert!(embedding.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    type Answer = std::result::Result<MemoryObservation, BackendError>;
+    type Request = (&'static str, bool, HostRead);
+    const AMPLE: u64 = 1 << 36;
+
+    /// Scripted observation with `host` bytes of host headroom and `device` usable device
+    /// bytes, which `usable_bytes(0)` reports exactly.
+    fn observation(host: u64, device: u64) -> MemoryObservation {
+        MemoryObservation {
+            device: MemoryBudget {
+                total_bytes: device + MEMORY_RESERVE_BYTES,
+                free_bytes: u64::MAX / 2,
+                limit_bytes: None,
+            },
+            host_usable: Some(host),
+        }
+    }
+
+    /// Answers observations in order; a request beyond the script panics.
+    fn answers(
+        answers: Vec<Answer>,
+    ) -> impl FnMut(&'static str, bool, HostRead) -> Option<Answer> + 'static {
+        let mut answers = VecDeque::from(answers);
+        move |_: &'static str, _: bool, _: HostRead| {
+            Some(answers.pop_front().expect("unscripted observation"))
+        }
+    }
+
+    /// Clears this thread's observer and outcome log when dropped, including on panic.
+    struct ObserverReset;
+
+    impl Drop for ObserverReset {
+        fn drop(&mut self) {
+            OBSERVER.with(|slot| *slot.borrow_mut() = None);
+            OUTCOMES.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Runs `run` with `script` as this thread's admission observer. `script` answers each
+    /// observation, and `None` falls through to the real observer. Returns the value of `run`,
+    /// every observation request `(stage, reclaim, host)`, and every admission outcome
+    /// `(stage, lazy_reclaims, ok)`.
+    fn observed<T>(
+        mut script: impl FnMut(&'static str, bool, HostRead) -> Option<Answer> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> (T, Vec<Request>, AdmissionLog) {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&requests);
+        OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(
+                move |_: &Device, stage: &'static str, reclaim: bool, host: HostRead| {
+                    log.borrow_mut().push((stage, reclaim, host));
+                    script(stage, reclaim, host)
+                },
+            ));
+        });
+        OUTCOMES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        let reset = ObserverReset;
+        let value = run();
+        let outcomes = OUTCOMES
+            .with(|slot| slot.borrow_mut().take())
+            .unwrap_or_default();
+        drop(reset);
+        let requests = requests.borrow().clone();
+        (value, requests, outcomes)
+    }
+
+    /// `preflight` at one small coarse size, reached through the same admission seam as the
+    /// recursive compact graph.
+    fn preflight_at(device: &Device, reclaim: Reclaim) -> Result<()> {
+        super::super::modern_runtime::preflight(
+            device,
+            reclaim,
+            super::super::modern_runtime::LayoutAdmissionStage::BeforeCsrUpload,
+            LayoutOperation::Fit,
+            6,
+            6,
+            2,
+            2,
+            6,
+            12,
+            12,
+            &UMAPConfig::default(),
+            &[],
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// `n` points on a helix, the `multi_level_data` shape at a size with several coarse levels.
+    fn repeated_fit_rows(n: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 * 0.031;
+                vec![
+                    t.cos() * (1.0 + 0.05 * t),
+                    t.sin() * (1.0 + 0.05 * t),
+                    0.1 * t,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recursive_layout_admission_cpu_semantics_share_one_budget() {
+        // CPU staging (host + device bytes) and device coordinates share one budget.
+        let device = Device::cpu();
+        let stage = "recursive coarse layout";
+        let (result, requests, outcomes) =
+            observed(answers(vec![Ok(observation(150, 150))]), || {
+                admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy)
+            });
+        result.unwrap();
+        assert_eq!(requests, [(stage, false, HostRead::Read)]);
+        assert_eq!(outcomes, [(stage, 0, true)]);
+
+        let (result, requests, outcomes) = observed(
+            answers(vec![Ok(observation(149, 149)), Ok(observation(150, 150))]),
+            || admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy),
+        );
+        result.unwrap();
+        assert_eq!(
+            requests,
+            [
+                (stage, false, HostRead::Read),
+                (stage, true, HostRead::Read)
+            ]
+        );
+        assert_eq!(outcomes, [(stage, 1, true)]);
+
+        let (result, requests, outcomes) = observed(
+            answers(vec![Ok(observation(149, 149)), Ok(observation(149, 149))]),
+            || admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy),
+        );
+        assert!(matches!(result, Err(UmapError::Capacity(_))), "{result:?}");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(outcomes, [(stage, 1, false)]);
+    }
+
+    #[test]
+    fn recursive_layout_admission_cuda_semantics_use_separate_budgets() {
+        // Scripted observations replace the driver query, so a CUDA device value needs no GPU.
+        let device = Device::cuda(0);
+        let stage = "recursive coarse layout";
+        // Host 100 and device 50 fit separately, although their sum exceeds the host budget.
+        let (result, requests, outcomes) =
+            observed(answers(vec![Ok(observation(100, 50))]), || {
+                admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy)
+            });
+        result.unwrap();
+        assert_eq!(requests, [(stage, false, HostRead::Read)]);
+        assert_eq!(outcomes, [(stage, 0, true)]);
+
+        // The device budget alone rejects 49 < 50; the reclaimed observation accepts.
+        let (result, requests, outcomes) = observed(
+            answers(vec![Ok(observation(100, 49)), Ok(observation(100, 50))]),
+            || admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy),
+        );
+        result.unwrap();
+        assert_eq!(
+            requests,
+            [
+                (stage, false, HostRead::Read),
+                (stage, true, HostRead::Read)
+            ]
+        );
+        assert_eq!(outcomes, [(stage, 1, true)]);
+
+        // The host budget alone rejects 99 < 100 twice; no third observation is requested.
+        let (result, requests, outcomes) = observed(
+            answers(vec![Ok(observation(99, 1000)), Ok(observation(99, 1000))]),
+            || admit_recursive_layout(&device, stage, 100, 50, Reclaim::Lazy),
+        );
+        assert!(matches!(result, Err(UmapError::Capacity(_))), "{result:?}");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(outcomes, [(stage, 1, false)]);
+    }
+
+    #[test]
+    fn preflight_admission_scripted_per_backend() {
+        const STAGE: &str = "modern preflight";
+        for backend in recursive_backends() {
+            let device = selected_device(backend).unwrap().0;
+
+            let (result, requests, outcomes) =
+                observed(answers(vec![Ok(observation(AMPLE, AMPLE))]), || {
+                    preflight_at(&device, Reclaim::Lazy)
+                });
+            result.unwrap();
+            assert_eq!(requests, [(STAGE, false, HostRead::Read)]);
+            assert_eq!(outcomes, [(STAGE, 0, true)]);
+
+            let (result, requests, outcomes) = observed(
+                answers(vec![Ok(observation(0, 0)), Ok(observation(AMPLE, AMPLE))]),
+                || preflight_at(&device, Reclaim::Lazy),
+            );
+            result.unwrap();
+            assert_eq!(
+                requests,
+                [
+                    (STAGE, false, HostRead::Read),
+                    (STAGE, true, HostRead::Read)
+                ]
+            );
+            assert_eq!(outcomes, [(STAGE, 1, true)]);
+
+            let (result, requests, outcomes) = observed(
+                answers(vec![Ok(observation(0, 0)), Ok(observation(0, 0))]),
+                || preflight_at(&device, Reclaim::Lazy),
+            );
+            assert!(matches!(result, Err(UmapError::Memory(_))), "{result:?}");
+            assert_eq!(requests.len(), 2);
+            assert_eq!(outcomes, [(STAGE, 1, false)]);
+
+            // Eager observes once with reclaim and never retries.
+            let (result, requests, outcomes) =
+                observed(answers(vec![Ok(observation(0, 0))]), || {
+                    preflight_at(&device, Reclaim::Eager)
+                });
+            assert!(matches!(result, Err(UmapError::Memory(_))), "{result:?}");
+            assert_eq!(requests, [(STAGE, true, HostRead::Read)]);
+            assert_eq!(outcomes, [(STAGE, 0, false)]);
+        }
+    }
+
+    #[test]
+    fn eager_fit_and_transform_observe_only_with_reclaim() {
+        let data: Vec<Vec<f32>> = (0..12)
+            .map(|i| vec![i as f32 * 0.2, (i as f32 * 0.7).sin()])
+            .collect();
+        let estimator = UMAP::new(
+            UMAPConfig {
+                optimizer: super::super::Optimizer::Adam,
+                n_neighbors: 4,
+                n_epochs: Some(3),
+                init: Init::Random,
+                random_state: Some(17),
+                ..Default::default()
+            },
+            super::super::BackendChoice::Cpu,
+            NeighborSearch::Exact,
+        );
+        let (fitted, requests, outcomes) = observed(
+            |_: &'static str, _: bool, _: HostRead| None,
+            || estimator.fit(&data),
+        );
+        let fitted = fitted.unwrap();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|(_, reclaim, _)| *reclaim),
+            "{requests:?}"
+        );
+        assert!(
+            outcomes.iter().all(|(_, lazy, _)| *lazy == 0),
+            "{outcomes:?}"
+        );
+
+        let (transformed, requests, outcomes) = observed(
+            |_: &'static str, _: bool, _: HostRead| None,
+            || fitted.transform(&data),
+        );
+        assert_eq!(transformed.unwrap().len(), data.len());
+        assert!(
+            requests.iter().all(|(_, reclaim, _)| *reclaim),
+            "{requests:?}"
+        );
+        assert!(
+            outcomes.iter().all(|(_, lazy, _)| *lazy == 0),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn recursive_coarse_layout_lazy_reclaim_admits_on_real_backend() {
+        const STAGE: &str = "recursive coarse layout";
+        let data = multi_level_data();
+        for backend in recursive_backends() {
+            let estimator = recursive_estimator(backend, super::super::Optimizer::Adam, 4, 4);
+            let mut injected = false;
+            // Only the first Lazy coarse-layout observation is zero; the rest are real.
+            let (fitted, requests, outcomes) = observed(
+                move |stage: &'static str, reclaim: bool, _: HostRead| {
+                    if stage == STAGE && !reclaim && !injected {
+                        injected = true;
+                        Some(Ok(observation(0, 0)))
+                    } else {
+                        None
+                    }
+                },
+                || estimator.fit(&data),
+            );
+            fitted.unwrap();
+            assert_eq!(
+                requests.iter().find(|(stage, _, _)| *stage == STAGE),
+                Some(&(STAGE, false, HostRead::Read))
+            );
+            let coarse: Vec<_> = outcomes
+                .iter()
+                .filter(|(stage, _, _)| *stage == STAGE)
+                .collect();
+            // The zero observation rejected, one real reclaim re-observed, and the level admitted.
+            assert_eq!(*coarse[0], (STAGE, 1, true));
+            assert_eq!(coarse.iter().filter(|(_, lazy, _)| *lazy == 1).count(), 1);
+        }
+    }
+
+    #[test]
+    fn recursive_repeated_fit_admits_coarse_layouts_and_is_stable() {
+        let data = repeated_fit_rows(3000);
+        for backend in recursive_backends() {
+            let estimator = recursive_estimator(backend, super::super::Optimizer::Adam, 8, 64);
+            let mut embeddings = Vec::new();
+            for _ in 0..3 {
+                let (fitted, log) = recorded(|| estimator.fit(&data).unwrap());
+                // 3000 -> 750 -> 188 -> 47 with threshold 64: two coarse layouts per fit.
+                let coarse = log
+                    .iter()
+                    .filter(|(name, _, _)| *name == "recursive coarse layout")
+                    .count();
+                assert!(coarse >= 2, "coarse layouts admitted: {coarse}");
+                embeddings.push(fitted.embedding().clone());
+            }
+            assert_eq!(embeddings[0], embeddings[1]);
+            assert_eq!(embeddings[1], embeddings[2]);
         }
     }
 

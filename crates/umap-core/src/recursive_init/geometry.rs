@@ -1,10 +1,12 @@
 //! Host-side geometry for recursive initialization.
 
+use super::FeatureRows;
 use super::graph::HostCsr;
 use crate::dense::{self, ColMat, ColRef, gemm_nn_into, gemm_nt_into, gemm_tn};
 use crate::{Result, UmapError};
 use rand::RngExt;
 use rand::rngs::StdRng;
+use rayon::prelude::*;
 
 /// Row-major coordinates; only rows selected by `mask` contain anchor data.
 pub(crate) struct Anchor {
@@ -87,11 +89,29 @@ pub(crate) fn anchor_allocation_bytes(
     Ok(qr_peak.max(svd_peak).max(final_peak))
 }
 
-/// Peak live Procrustes allocations, excluding the layout and anchor.
-pub(crate) fn procrustes_allocation_bytes(d: usize) -> Result<usize> {
+/// Peak live prolongation allocations: the f64 accumulator, the f32 output and the column means.
+pub(crate) fn prolongation_allocation_bytes(n: usize, d: usize) -> Result<usize> {
+    let accumulator = size(size(n, d, "prolongation")?, 12, "prolongation")?;
+    accumulator
+        .checked_add(size(d, 8, "prolongation means")?)
+        .ok_or(UmapError::Overflow("prolongation"))
+}
+
+/// Peak live Procrustes allocations, excluding the layout and anchor. `samples` is the sampled
+/// row list, live throughout. The `threads` row buffers exist only during apply.
+pub(crate) fn procrustes_allocation_bytes(
+    d: usize,
+    samples: usize,
+    threads: usize,
+) -> Result<usize> {
     let mat = matrix_bytes(d, d)?;
     let means = size(d, 16, "procrustes means")?;
     let svd_peak = sum_bytes(&[means, mat, dense::thin_svd_bytes(d, d)?])?;
+    let row_buffers = size(
+        size(threads, d, "procrustes row buffers")?,
+        4,
+        "procrustes row buffers",
+    )?;
     let rotation_peak = sum_bytes(&[
         means,
         mat,
@@ -101,9 +121,12 @@ pub(crate) fn procrustes_allocation_bytes(d: usize) -> Result<usize> {
         mat,
         mat,
         size(d, 8, "procrustes singular values")?,
-        size(d, 4, "procrustes row")?,
+        row_buffers,
     ])?;
-    Ok(svd_peak.max(rotation_peak))
+    svd_peak
+        .max(rotation_peak)
+        .checked_add(size(samples, 8, "procrustes samples")?)
+        .ok_or(UmapError::Overflow("procrustes allocations"))
 }
 
 fn dense_anchor_factors(
@@ -126,20 +149,31 @@ fn dense_anchor_factors(
     Ok((projected, s, v))
 }
 
-/// Construct a sampled PCA anchor. `data` is a row-major n by features matrix.
+// Nested rows must all share the first row's width. Flat values must fill exactly `n` rows, so a
+// partial trailing row is rejected even when `rows()` equals `n`.
+fn rows_match_shape(data: FeatureRows<'_>, n: usize, features: usize) -> Result<bool> {
+    Ok(match data {
+        FeatureRows::Nested(rows) => rows.iter().all(|row| row.len() == features),
+        FeatureRows::Flat { values, .. } => values.len() == size(n, features, "anchor input")?,
+    })
+}
+
+/// Construct a sampled PCA anchor over `n` rows of `data`, read in place.
 pub(crate) fn anchor_reference(
-    data: &[f32],
+    data: FeatureRows<'_>,
     n: usize,
-    features: usize,
     dimensions: usize,
     sample_size: usize,
     rng: &mut StdRng,
 ) -> Result<Anchor> {
+    // Width zero is checked before any row access, so `row(i)` never sees an empty row.
+    let features = data.features();
     if n == 0
         || features == 0
         || dimensions == 0
         || sample_size == 0
-        || data.len() != size(n, features, "anchor input")?
+        || data.rows() != n
+        || !rows_match_shape(data, n, features)?
     {
         return Err(UmapError::InvalidInput(
             "invalid recursive anchor shape".into(),
@@ -163,8 +197,9 @@ pub(crate) fn anchor_reference(
     }
     let mut means = zeros::<f64>(features, "anchor means")?;
     for &row in &sample {
+        let values = data.row(row);
         for j in 0..features {
-            means[j] += f64::from(data[row * features + j]);
+            means[j] += f64::from(values[j]);
         }
     }
     for x in &mut means {
@@ -180,7 +215,7 @@ pub(crate) fn anchor_reference(
     for i in 0..m {
         for j in 0..p {
             let (row, col) = if transposed { (j, i) } else { (i, j) };
-            matrix[(i, j)] = f64::from(data[sample[row] * features + col]) - means[col];
+            matrix[(i, j)] = f64::from(data.row(sample[row])[col]) - means[col];
         }
     }
     let width = dimensions
@@ -404,33 +439,42 @@ pub(crate) fn prolongate(
     d: usize,
 ) -> Result<Vec<f32>> {
     let n = graph.n;
-    let mut result = zeros::<f64>(size(n, d, "prolongation")?, "prolongation")?;
-    for row in 0..n {
-        let mut total = 0.0;
-        for edge in graph.indptr[row]..graph.indptr[row + 1] {
-            let w = f64::from(graph.weights[edge]);
-            total += w;
-            let p = labels[graph.indices[edge]] as usize;
-            for j in 0..d {
-                result[row * d + j] += w * f64::from(coarse[p * d + j]);
+    let len = size(n, d, "prolongation")?;
+    if d == 0 {
+        // No columns: nothing to compute, and `par_chunks_mut(0)` would panic.
+        return Ok(Vec::new());
+    }
+    let mut result = zeros::<f64>(len, "prolongation")?;
+    // Each row keeps its sequential edge order, so the sums match HEAD bit for bit.
+    result
+        .par_chunks_mut(d)
+        .enumerate()
+        .for_each(|(row, values)| {
+            let mut total = 0.0;
+            for edge in graph.indptr[row]..graph.indptr[row + 1] {
+                let w = f64::from(graph.weights[edge]);
+                total += w;
+                let p = labels[graph.indices[edge]] as usize;
+                for (j, value) in values.iter_mut().enumerate() {
+                    *value += w * f64::from(coarse[p * d + j]);
+                }
             }
-        }
-        for j in 0..d {
-            result[row * d + j] = 0.5
-                * (if total > 0.0 {
-                    result[row * d + j] / total
-                } else {
-                    0.0
-                } + f64::from(coarse[labels[row] as usize * d + j]));
-        }
+            for (j, value) in values.iter_mut().enumerate() {
+                *value = 0.5
+                    * (if total > 0.0 { *value / total } else { 0.0 }
+                        + f64::from(coarse[labels[row] as usize * d + j]));
+            }
+        });
+    let mut means = zeros::<f64>(d, "prolongation means")?;
+    for (j, mean) in means.iter_mut().enumerate() {
+        *mean = (0..n).map(|i| result[i * d + j]).sum::<f64>() / n as f64;
     }
-    let mut out = zeros::<f32>(result.len(), "prolongation output")?;
-    for j in 0..d {
-        let mean = (0..n).map(|i| result[i * d + j]).sum::<f64>() / n as f64;
-        for i in 0..n {
-            out[i * d + j] = (result[i * d + j] - mean) as f32;
+    let mut out = zeros::<f32>(len, "prolongation output")?;
+    out.par_chunks_mut(d).enumerate().for_each(|(row, values)| {
+        for (j, value) in values.iter_mut().enumerate() {
+            *value = (result[row * d + j] - means[j]) as f32;
         }
-    }
+    });
     if !out.iter().all(|x| x.is_finite()) {
         return Err(UmapError::Numerical(
             "non-finite recursive prolongation".into(),
@@ -449,14 +493,17 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
             "recursive anchor has no sampled rows".into(),
         ));
     }
+    // Ascending sampled rows, so every accumulation below keeps HEAD's order.
+    let mut samples = zeros::<usize>(count, "procrustes samples")?;
+    for (slot, row) in samples.iter_mut().zip((0..n).filter(|&i| anchor.mask[i])) {
+        *slot = row;
+    }
     let mut a_mean = zeros::<f64>(d, "procrustes anchor mean")?;
     let mut x_mean = zeros::<f64>(d, "procrustes layout mean")?;
-    for i in 0..n {
-        if anchor.mask[i] {
-            for j in 0..d {
-                a_mean[j] += f64::from(anchor.values[i * d + j]);
-                x_mean[j] += f64::from(layout[i * d + j]);
-            }
+    for &i in &samples {
+        for j in 0..d {
+            a_mean[j] += f64::from(anchor.values[i * d + j]);
+            x_mean[j] += f64::from(layout[i * d + j]);
         }
     }
     for j in 0..d {
@@ -465,12 +512,10 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
     }
     let mut a_norm = 0.0;
     let mut x_norm = 0.0;
-    for i in 0..n {
-        if anchor.mask[i] {
-            for j in 0..d {
-                a_norm += (f64::from(anchor.values[i * d + j]) - a_mean[j]).powi(2);
-                x_norm += (f64::from(layout[i * d + j]) - x_mean[j]).powi(2);
-            }
+    for &i in &samples {
+        for j in 0..d {
+            a_norm += (f64::from(anchor.values[i * d + j]) - a_mean[j]).powi(2);
+            x_norm += (f64::from(layout[i * d + j]) - x_mean[j]).powi(2);
         }
     }
     if a_norm == 0.0 || x_norm == 0.0 {
@@ -481,9 +526,9 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
     for j in 0..d {
         for k in 0..d {
             covariance[(j, k)] = {
-                (0..n)
-                    .filter(|&i| anchor.mask[i])
-                    .map(|i| {
+                samples
+                    .iter()
+                    .map(|&i| {
                         (f64::from(layout[i * d + j]) - x_mean[j])
                             * (f64::from(anchor.values[i * d + k]) - a_mean[k])
                     })
@@ -493,19 +538,24 @@ pub(crate) fn procrustes_align(layout: &mut [f32], anchor: &Anchor) -> Result<()
         }
     }
     let rotation = optimal_rotation(covariance.as_ref())?;
-    let mut row = zeros::<f32>(d, "procrustes row")?;
-    for i in 0..n {
-        for j in 0..d {
-            row[j] = (0..d)
-                .map(|k| f64::from(layout[i * d + k]) * rotation[(k, j)])
-                .sum::<f64>() as f32;
-        }
-        if !row.iter().all(|x| x.is_finite()) {
-            return Err(UmapError::Numerical("non-finite recursive rotation".into()));
-        }
-        layout[i * d..(i + 1) * d].copy_from_slice(&row);
-    }
-    Ok(())
+    // Each row reads only its own coordinates, so rows rotate independently. Buffers are created
+    // per worker split: at most one per concurrently running leaf, bounded by the thread count.
+    layout[..n * d].par_chunks_mut(d).try_for_each_init(
+        || zeros::<f32>(d, "procrustes row"),
+        |buffer, chunk| -> Result<()> {
+            let row = buffer.as_mut().map_err(|error| error.clone())?;
+            for j in 0..d {
+                row[j] = (0..d)
+                    .map(|k| f64::from(chunk[k]) * rotation[(k, j)])
+                    .sum::<f64>() as f32;
+            }
+            if !row.iter().all(|x| x.is_finite()) {
+                return Err(UmapError::Numerical("non-finite recursive rotation".into()));
+            }
+            chunk.copy_from_slice(row);
+            Ok(())
+        },
+    )
 }
 
 fn optimal_rotation(c: ColRef<'_>) -> Result<ColMat> {
@@ -580,7 +630,11 @@ mod sizing_tests {
                 }
             }
             let mut rng = StdRng::seed_from_u64(1);
-            let anchor = anchor_reference(&data, n, p, 2, n, &mut rng).unwrap();
+            let flat = FeatureRows::Flat {
+                values: &data,
+                features: p,
+            };
+            let anchor = anchor_reference(flat, n, 2, n, &mut rng).unwrap();
             assert!(anchor.mask.iter().all(|&x| x));
             for axis in 0..2 {
                 let scores: Vec<f64> = (0..n)
@@ -593,8 +647,8 @@ mod sizing_tests {
                 let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let mut direct: f64 = 0.0;
                 let mut flipped: f64 = 0.0;
-                for i in 0..n {
-                    let expected = 10.0 * (scores[i] - min) / (max - min);
+                for (i, &score) in scores.iter().enumerate() {
+                    let expected = 10.0 * (score - min) / (max - min);
                     let actual = f64::from(anchor.values[i * 2 + axis]);
                     direct = direct.max((actual - expected).abs());
                     flipped = flipped.max((actual - (10.0 - expected)).abs());
@@ -610,12 +664,20 @@ mod sizing_tests {
     #[test]
     fn anchor_rank_deficient_and_constant() {
         let mut rng = StdRng::seed_from_u64(42);
-        let a = anchor_reference(&[3.0; 96], 32, 3, 2, 32, &mut rng).unwrap();
+        let constant = FeatureRows::Flat {
+            values: &[3.0; 96],
+            features: 3,
+        };
+        let a = anchor_reference(constant, 32, 2, 32, &mut rng).unwrap();
         assert!(a.values.iter().all(|&v| v == 0.0));
         let data: Vec<f32> = (0..32)
             .flat_map(|i| [i as f32, 2.0 * i as f32, -3.0 * i as f32])
             .collect();
-        let a = anchor_reference(&data, 32, 3, 2, 13, &mut rng).unwrap();
+        let flat = FeatureRows::Flat {
+            values: &data,
+            features: 3,
+        };
+        let a = anchor_reference(flat, 32, 2, 13, &mut rng).unwrap();
         assert_eq!(a.mask.iter().filter(|&&x| x).count(), 13);
         for i in 0..32 {
             for axis in 0..2 {
@@ -647,7 +709,11 @@ mod sizing_tests {
             .into_iter()
             .flat_map(|x| [x, 2.0 * x])
             .collect();
-        let a = anchor_reference(&data, 5, 2, 1, 5, &mut StdRng::seed_from_u64(7)).unwrap();
+        let flat = FeatureRows::Flat {
+            values: &data,
+            features: 2,
+        };
+        let a = anchor_reference(flat, 5, 1, 5, &mut StdRng::seed_from_u64(7)).unwrap();
         assert!(a.values[0] > a.values[4]);
     }
 
@@ -771,10 +837,11 @@ mod sizing_tests {
                         }
                         let diag = work[j][j];
                         det *= diag;
-                        for i in j + 1..d {
-                            let f = work[i][j] / diag;
-                            for k in j + 1..d {
-                                work[i][k] -= f * work[j][k];
+                        let pivot_row = work[j].clone();
+                        for row in work.iter_mut().skip(j + 1) {
+                            let f = row[j] / diag;
+                            for (dst, &src) in row.iter_mut().zip(&pivot_row).skip(j + 1) {
+                                *dst -= f * src;
                             }
                         }
                     }
@@ -794,28 +861,63 @@ mod sizing_tests {
 
     #[test]
     fn geometry_stays_within_planned_peak() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
-        for (n, p, sample) in [(80, 5, 64), (20, 30, 8)] {
-            let data: Vec<f32> = (0..n * p)
-                .map(|i| ((i as f64 * 0.13).sin() + (i as f64 * 0.017).cos()) as f32)
-                .collect();
-            let mut rng = StdRng::seed_from_u64(1);
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            for (n, p, sample) in [(80, 5, 64), (20, 30, 8)] {
+                let data: Vec<f32> = (0..n * p)
+                    .map(|i| ((i as f64 * 0.13).sin() + (i as f64 * 0.017).cos()) as f32)
+                    .collect();
+                // Nested input is borrowed in place, so the probe sees no copy of the rows.
+                let rows: Vec<Vec<f32>> = data.chunks(p).map(<[f32]>::to_vec).collect();
+                let mut rng = StdRng::seed_from_u64(1);
+                let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
+                    anchor_reference(FeatureRows::Nested(&rows), n, 2, sample, &mut rng)
+                });
+                let anchor = result.unwrap();
+                let bound = anchor_allocation_bytes(n, p, 2, sample).unwrap();
+                assert!(peak <= bound, "anchor {n}x{p}: {peak} > {bound}");
+                let mut layout: Vec<f32> = (0..n * 2).map(|i| (i as f32 * 0.13).sin()).collect();
+                let count = anchor.mask.iter().filter(|&&x| x).count();
+                let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
+                    procrustes_align(&mut layout, &anchor)
+                });
+                result.unwrap();
+                let bound =
+                    procrustes_allocation_bytes(2, count, pool.current_num_threads()).unwrap();
+                assert!(
+                    peak <= bound,
+                    "procrustes {threads} threads: {peak} > {bound}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prolongation_stays_within_planned_peak() {
+        let (n, d, parts) = (5000, 4, 7);
+        let heads: Vec<usize> = (0..n - 1).flat_map(|row| [row, row + 1]).collect();
+        let tails: Vec<usize> = (0..n - 1).flat_map(|row| [row + 1, row]).collect();
+        let weights = vec![1.0f32; heads.len()];
+        let graph = HostCsr::from_coo(n, &heads, &tails, &weights).unwrap();
+        let labels: Vec<i32> = (0..n).map(|row| (row % parts) as i32).collect();
+        let coarse: Vec<f32> = (0..parts * d).map(|i| i as f32 * 0.25 - 3.0).collect();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
             let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
-                anchor_reference(&data, n, p, 2, sample, &mut rng)
-            });
-            let anchor = result.unwrap();
-            let bound = anchor_allocation_bytes(n, p, 2, sample).unwrap();
-            assert!(peak <= bound, "anchor {n}x{p}: {peak} > {bound}");
-            let mut layout: Vec<f32> = (0..n * 2).map(|i| (i as f32 * 0.13).sin()).collect();
-            let (result, peak) = crate::allocation_probe::peak_during(&pool, || {
-                procrustes_align(&mut layout, &anchor)
+                prolongate(&graph, &labels, &coarse, d)
             });
             result.unwrap();
-            let bound = procrustes_allocation_bytes(2).unwrap();
-            assert!(peak <= bound, "procrustes: {peak} > {bound}");
+            let bound = prolongation_allocation_bytes(n, d).unwrap();
+            assert!(
+                peak <= bound,
+                "prolongation {threads} threads: {peak} > {bound}"
+            );
         }
     }
 
@@ -825,6 +927,123 @@ mod sizing_tests {
         assert!(anchor_allocation_bytes(32, 31, 2, 8).unwrap() > 32 * 2 * 4);
         assert!(anchor_allocation_bytes(usize::MAX, 3, 2, 1).is_err());
         assert!(anchor_allocation_bytes(8, 3, usize::MAX, 4).is_err());
-        assert!(procrustes_allocation_bytes(usize::MAX).is_err());
+        assert!(procrustes_allocation_bytes(usize::MAX, 0, 1).is_err());
+        assert!(procrustes_allocation_bytes(2, usize::MAX, 1).is_err());
+        assert!(procrustes_allocation_bytes(2, 1, usize::MAX).is_err());
+        assert!(prolongation_allocation_bytes(usize::MAX, 2).is_err());
+    }
+
+    fn is_invalid_shape(result: Result<Anchor>) -> bool {
+        result.err()
+            == Some(UmapError::InvalidInput(
+                "invalid recursive anchor shape".into(),
+            ))
+    }
+
+    #[test]
+    fn anchor_rejects_malformed_feature_rows() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let n = 4;
+        let row = |len: usize| vec![0.5f32; len];
+        let zero_width: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let ragged = [row(2), row(3), row(2), row(2)];
+        let too_few = [row(2), row(2), row(2)];
+        let too_many = [row(2), row(2), row(2), row(2), row(2)];
+        let flat_six = vec![0.5f32; 6];
+        let flat_ten = vec![0.5f32; 10];
+        let flat_seven = vec![0.5f32; 7];
+        let flat_nine = vec![0.5f32; 9];
+        // Zero width is rejected before any row is read.
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Flat {
+                values: &[],
+                features: 0
+            },
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Nested(&zero_width),
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Nested(&[]),
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Nested(&ragged),
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Nested(&too_few),
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        assert!(is_invalid_shape(anchor_reference(
+            FeatureRows::Nested(&too_many),
+            n,
+            2,
+            4,
+            &mut rng,
+        )));
+        // Flat with one whole row too few or too many, a partial trailing row, and a partial row
+        // whose floor division still gives n.
+        for values in [&flat_six, &flat_ten, &flat_seven, &flat_nine] {
+            assert!(is_invalid_shape(anchor_reference(
+                FeatureRows::Flat {
+                    values,
+                    features: 2
+                },
+                n,
+                2,
+                4,
+                &mut rng,
+            )));
+        }
+    }
+
+    #[test]
+    fn nested_and_flat_anchors_are_bit_identical() {
+        let (n, p) = (40, 5);
+        let values: Vec<f32> = (0..n * p).map(|i| (i as f32 * 0.37).sin() * 3.0).collect();
+        let rows: Vec<Vec<f32>> = values.chunks(p).map(<[f32]>::to_vec).collect();
+        // Sample sizes cover the non-transposed (sample >= features) and transposed paths.
+        for sample in [40, 9, 3] {
+            let nested = anchor_reference(
+                FeatureRows::Nested(&rows),
+                n,
+                2,
+                sample,
+                &mut StdRng::seed_from_u64(9),
+            )
+            .unwrap();
+            let flat = anchor_reference(
+                FeatureRows::Flat {
+                    values: &values,
+                    features: p,
+                },
+                n,
+                2,
+                sample,
+                &mut StdRng::seed_from_u64(9),
+            )
+            .unwrap();
+            assert_eq!(nested.mask, flat.mask, "sample {sample}");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&nested.values), bits(&flat.values), "sample {sample}");
+        }
     }
 }

@@ -232,6 +232,7 @@ impl ExecutionMarker {
 /// mapped once; CUDA host arrays are pinned and retained until upload completion.
 pub(super) struct ModernOrders {
     source: Order,
+    stream: StreamId,
     negative: Option<Order>,
     active: usize,
     epoch: usize,
@@ -497,6 +498,7 @@ impl ModernOrders {
         };
         Ok(Self {
             source,
+            stream,
             negative,
             active: 0,
             epoch: 0,
@@ -515,6 +517,13 @@ impl ModernOrders {
             #[cfg(test)]
             witness: None,
         })
+    }
+
+    pub(super) fn fence(&self) -> Result<()> {
+        let client = &self.source.tensors[self.active].client;
+        self.stream
+            .executes(|| burn::cubecl::future::block_on(client.sync()))
+            .map_err(|e| error(format!("modern order synchronization: {e}")))
     }
 
     pub(super) fn current(&self) -> (&CubeTensor, &CubeTensor) {

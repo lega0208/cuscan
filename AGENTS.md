@@ -21,7 +21,9 @@ UMAP defaults to `Init::Auto` (resolves to recursive for every optimizer) and
 `optimizer="compatibility", init="spectral"`) gives the previous defaults.
 Recursive initialization does host graph coarsening in
 `umap-core::recursive_init`; `UMAP::fit` in the facade drives it and runs the
-coarse Adam layouts on the device. `umap_core::init::initialize` is host-only:
+coarse Adam layouts on the device. Only recursive coarse-layout admissions defer
+idle-page reclamation until an admission check rejects the request.
+`umap_core::init::initialize` is host-only:
 it accepts explicit `Random`/`Spectral` and rejects `Recursive`/`Auto` with
 `InvalidConfig`, so it errors on `UMAPConfig::default()`.
 Modern layouts use compact positive sorted CSR edge positions for negative

@@ -2,6 +2,7 @@
 .DS_Store
 data/*
 *.bin
+!/crates/umap-core/tests/fixtures/recursive_host_bits.bin
 .gjc
 .venv/
 *.so

@@ -4,6 +4,7 @@
 
 mod backend_choice;
 mod estimator;
+mod memory_admission;
 mod modern_negatives;
 mod modern_orders;
 mod modern_runtime;
