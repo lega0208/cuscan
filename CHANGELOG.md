@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.4](https://github.com/lega0208/cuscan/compare/v0.1.3...v0.1.4) (2026-11-30)
+
+
+### Features
+
+* remove `faer` from initialization implementations ([e26c76d](https://github.com/lega0208/cuscan/commit/e26c76dbeeb6ac8f3cab33fb68ff1e8f90bb9c2e))
+
+
+### Performance
+
+* recursive init optimizations, now ~40% faster than python ([0cdb3d8](https://github.com/lega0208/cuscan/commit/0cdb3d8f41f09666dc74f2eb1a8a98e75b0f8cf0))
+
 ## [0.1.3](https://github.com/lega0208/cuscan/compare/v0.1.2...v0.1.3) (2026-11-24)
 
 
